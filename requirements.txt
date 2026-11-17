@@ -1,0 +1,11 @@
+torch==2.8.0
+torchvision==0.23.0
+torchaudio==2.8.0
+qwen-asr==0.0.6
+gradio==5.49.1
+fastapi==0.115.12
+uvicorn==0.34.2
+python-multipart==0.0.20
+soundfile==0.13.1
+httpx==0.28.1
+numpy==2.2.6

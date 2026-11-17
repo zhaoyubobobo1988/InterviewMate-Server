@@ -1,0 +1,22 @@
+MySQL
+PostgreSQL
+Redis
+Kafka
+Docker
+Kubernetes
+Python
+PyTorch
+Java
+JVM
+GC
+C++
+C#
+Spring Boot
+Spring Cloud
+GitHub
+Git
+SQL
+NoSQL
+Elasticsearch
+MongoDB
+RabbitMQ
