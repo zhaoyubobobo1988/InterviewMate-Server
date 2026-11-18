@@ -87,7 +87,9 @@ registry.json 只保存摘要与启用状态；通过临时文件原子替换，
 
 默认启动使用 Transformers。叠加 `compose.vllm.yaml` 可选用 vLLM 0.14.0。该版本与 qwen-asr 0.0.6 配套，镜像沿用本地权重，包含 Triton 初始化所需的编译器。两个后端都使用现有的转写、语音回答和个人热词接口。
 
-请求按用户轮转进入队列。vLLM 后端有空位时立即提交音频，每条识别完成后单独返回并释放位置。`ASR_VLLM_MAX_SEQS` 默认 4，同时限制应用放行的请求数和引擎序列数。`ASR_BATCH_AUDIO_SECONDS` 限制正在识别的音频合计时长，排队超时以及全局、每用户限额沿用现有配置。`ASR_BATCH_WAIT_MS` 供 Transformers 的固定批次使用。
+请求按用户轮转进入队列。vLLM 后端有空位时立即提交音频，每条识别完成后单独返回并释放位置。`ASR_VLLM_MAX_SEQS` 默认 32，同时限制应用放行的请求数和引擎序列数。`ASR_BATCH_AUDIO_SECONDS` 默认 180 秒，限制正在识别的音频合计时长。`ASR_BATCH_WAIT_MS` 供 Transformers 的固定批次使用。
+
+服务默认允许多个用户同时提交合计 32 条音频。32 条各 3.75 秒合计 120 秒，可以全部提交到引擎。32 条各 30 秒合计 960 秒，在全局待处理上限 50 条和 1500 秒内，首批最多放行 6 条，其余按用户轮转补位，适用 3000 ms 排队期限。每个用户默认最多有 2 条未完成请求。
 
 vLLM 设 `ASR_VLLM_GPU_MEMORY_UTILIZATION=0.28`，用于模型、推理以及 KV 缓存的显存预算。按 A40 实测值，隔离引擎使整卡显存峰值从 5,691 MiB 增至 18,644 MiB。引擎单步最多处理 4096 个 token，长提示词可分段预填充。vLLM 转写响应的 `batch_size=1` 表示一次给引擎提交一条音频。使用 `/health.scheduler.running` 观察当前处理中的请求数。 [vLLM 调优文档](https://docs.vllm.ai/en/v0.14.0/configuration/optimization/)
 

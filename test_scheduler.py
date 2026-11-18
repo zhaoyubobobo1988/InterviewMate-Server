@@ -184,6 +184,31 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(asyncio.gather(*(jobs[label].future for label in "BCD")), 1)
         self.assertEqual(scheduler.snapshot()["outstanding_audio_seconds"], 0)
 
+    async def test_continuous_admits_32_requests_with_the_compose_audio_budgets(self):
+        limits = Limits(
+            batch_size=32, batch_audio_seconds=180, queue_timeout_ms=3000,
+            max_pending=50, max_audio_seconds=1500,
+        )
+        for seconds, expected_running in [(3.75, 32), (30, 6)]:
+            with self.subTest(seconds=seconds):
+                release = asyncio.Event()
+                self.gates.append(release)
+
+                async def infer(_samples, context, _request_id):
+                    await release.wait()
+                    return SimpleNamespace(text=context, language="Chinese")
+
+                scheduler = ContinuousScheduler(infer, limits)
+                self.schedulers.append(scheduler)
+                jobs = [self.enqueue(scheduler, f"user-{index}", str(index), seconds) for index in range(32)]
+                await asyncio.sleep(0)
+                self.assertEqual(scheduler.running, expected_running)
+                self.assertEqual(scheduler.queued, 32 - expected_running)
+                self.assertEqual(scheduler.snapshot()["outstanding_audio_seconds"], 32 * seconds)
+                release.set()
+                results = await asyncio.wait_for(asyncio.gather(*(job.future for job in jobs)), 1)
+                self.assertEqual([row["result"].text for row in results], [str(index) for index in range(32)])
+
     async def test_continuous_respects_audio_budget_and_releases_failed_slot(self):
         started = asyncio.Event()
         release = asyncio.Event()
