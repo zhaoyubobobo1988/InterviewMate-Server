@@ -15,9 +15,11 @@
 ```sh
 cp .env.example .env
 # 编辑 .env：替换 ASR_API_KEY，选择要使用的 ASR_GPU_ID。
+mkdir -p users
+test -f users/registry.json || printf '{"users": []}\n' > users/registry.json
 sh download.sh
 sh build.sh
-docker compose run --rm --no-deps asr python -m unittest -v test_app
+docker compose run --rm --no-deps asr python -m unittest -v test_app test_scheduler test_users
 docker compose up -d
 docker compose ps
 docker compose logs --tail 60 asr
@@ -35,9 +37,48 @@ docker compose logs --tail 60 asr
 - 音频：16 kHz、单声道、PCM16 WAV，最多 30 秒、2 MiB。
 - 可选 `prompt`：本次音频的专业词汇上下文，最多 4000 字符。
 - 返回 `text`，另附识别语言、接口处理耗时和本次上下文 SHA-256。
+- 新增 `request_id`、`queue_ms`、`inference_ms`、`batch_size`，原有客户端仍读取 `text`。
+- `GET /v1/asr/status`：同样需要 Bearer Key，返回当前负载、配置和累计计数；个人 Key 只显示自己的未完成数量，原服务 Key 可查看所有用户的未完成数量。
+
+## 多用户调度与个人 Key
+
+服务使用一个 Uvicorn worker 和一份 Qwen 模型。请求进入按用户轮转的有限队列，按批将独立音频和对应 context 送进模型。Compose 与 `.env.example` 的凑批窗口为 20 ms，每批同时受 `ASR_BATCH_SIZE=32` 条和 `ASR_BATCH_AUDIO_SECONDS=180` 秒限制。单条音频最多 30 秒，因此单批可以容纳 6 条各 30 秒的音频，或符合总时长的 32 条短音频。当前 Transformers 调用结束后会分发整批结果，再执行下一批。
+
+2026-11-18 在 测试 GPU 上用相同镜像和正式调度器做隔离测试。32 条各 3.75 秒的合成音频实际合成一批，模型推理用时 1.40 秒。12 条各 30 秒的音频同步入队，每个候选预算测两轮，排队上限为 3 秒。
+
+| 单批音长预算 | 实际完成的批次 | 每轮完成／超时 |
+| --- | --- | --- |
+| 120 秒 | 4＋4 | 8／4 |
+| 180 秒 | 6＋6 | 12／0 |
+| 240 秒 | 8＋4 | 12／0 |
+
+180 秒在本次测试中达到了 240 秒的成功数，并缩短了首批耗时。测试直接在进程内入队，耗时不含 HTTP 传输；未测试 32 条各 30 秒的 960 秒组合。
+
+当前 Compose 部署参数为每人执行与排队合计最多 2 条，全局最多 50 条及 1500 秒音频。等待开始识别最多 3000 ms，超时返回 `503 / queue_deadline_exceeded`；个人超额返回 `429 / user_limit`，全局满载返回 `503 / server_busy`。这些值是部署配置，不构成端到端延迟或支持人数的承诺。已经开始的计算在客户端断开后仍计入容量，直到真实执行完成。
+
+服务启动时会用无声短音频预热批量推理路径，成功后才进入 ready。2026-11-18 为对比 50 条 30 秒音频，部署配置从 1000 ms 排队、90 秒在途、30 秒每批预算调整为 3000 / 1500 / 120。源码 `Limits` 的独立启动回退值仍为 500 ms、90 秒与 30 秒；当前部署值由环境变量明确传入，应以运行时 `/v1/asr/status` 为准。之前的部署过程见 [部署记录](../../docs/multiuser-asr-deployment.md)，调整前结果见 [50 × 30 秒测试](../../docs/asr-50x30s-load-test-20261118.md)。
+
+原来的 `ASR_API_KEY` 保持可用，身份为 `legacy`。所有使用同一 Key 的电脑共享这个身份及限额；需要按人管理时，每人必须使用独立 Key。不能通过提交一个 user_id 字段冒充其他用户。
+
+在服务目录创建个人接入文件（明文只保存在指定文件，命令不打印 Key）：
+
+```sh
+python users.py --registry users/registry.json add colleague-1 --credential-file credentials/colleague-1.json
+python users.py --registry users/registry.json list
+python users.py --registry users/registry.json disable colleague-1
+```
+
+registry.json 只保存摘要与启用状态；通过临时文件原子替换，下一次个人 Key 请求会重新加载，不需要重载 GPU 模型。不要并行运行多个管理命令。明文接入文件按人私下交给对应使用者，不上传 Git；停用个人 Key 不影响其他用户。
+
+用户在现有客户端填写相同根地址与模型名、各自的 Key 即可使用。多人同时录音与长时间使用仍需按实际语音节奏测试；只完成短突发测试不能推出持续可用人数。
 
 `hotwords.txt` 每个非空行是一条公共术语。服务启动时将其组成模型 `context`；客户端个人热词以本次 `prompt` 追加，不修改公共词表。热词参与识别推理，不执行事后强制文字替换，也不保证所有术语一定正确。
 
 修改公共词表后执行 `docker compose restart asr`。停止服务使用 `docker compose down`，该命令不删除模型。
 
 桌面客户端已配置该服务后，可在仓库根目录运行 `node server/qwen-asr/verify_client.cjs` 测试健康、鉴权和两条自拟合成音频；这会实际调用识别服务。
+## 服务端回答
+
+当前版本支持识别后直接调用 DeepSeek，以及手动文字提问的 SSE 回答。部署时在私有 `.env` 填写 `AI_API_KEY`、`AI_API_BASE_URL`、`AI_MODEL`；留空密钥可继续仅使用ASR。客户端使用个人服务密钥，供应商密钥留在服务器。
+
+新接口：`/v1/answer-context`、`/v1/answers`、`/v1/audio/answers`。上下文和回答锁按身份隔离，须使用单worker；完整协议、迁移记录与验证见 [服务端回答](../../docs/server-answers.md)。后端检查命令为 `python -m unittest -v test_app test_scheduler test_users test_answers`（mock模型，无GPU亦可）。

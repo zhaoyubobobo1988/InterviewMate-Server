@@ -1,37 +1,64 @@
+import asyncio
 import hashlib
 import hmac
 import io
+import json
 import logging
 import os
-import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated
 
 import soundfile as sf
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
-from starlette.concurrency import run_in_threadpool
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
+from fastapi.responses import StreamingResponse
+
+from answers import (
+    AnswerContext,
+    AnswerContextRequest,
+    AnswerRequest,
+    AnswerService,
+    ClientGone,
+    answer_events,
+)
+from scheduler import Limits, Scheduler, busy
+from users import UserRegistry
 
 MODEL_ID = "Qwen/Qwen3-ASR-1.7B"
 MAX_UPLOAD_BYTES = 2 * 1024 * 1024
 logger = logging.getLogger("qwen_asr_service")
 
+SSE_HEADERS = {
+    "Cache-Control": "no-cache",
+    "Connection": "keep-alive",
+    "X-Accel-Buffering": "no",
+}
+
 
 def load_model():
+    import numpy as np
     import torch
     from qwen_asr import Qwen3ASRModel
 
     if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
         raise RuntimeError("ASR container must see exactly one CUDA GPU")
     logger.info("Loading %s on %s", MODEL_ID, torch.cuda.get_device_name(0))
-    return Qwen3ASRModel.from_pretrained(
+    model = Qwen3ASRModel.from_pretrained(
         os.environ["MODEL_PATH"],
         dtype=torch.bfloat16,
         device_map="cuda:0",
-        max_inference_batch_size=1,
+        max_inference_batch_size=app.state.limits.batch_size,
         max_new_tokens=256,
     )
+    # Initialize the actual batched CUDA path before advertising readiness.
+    model.transcribe(
+        audio=[(np.zeros(16000, dtype=np.float32), 16000) for _ in range(app.state.limits.batch_size)],
+        context=[app.state.context] * app.state.limits.batch_size,
+        language=None,
+    )
+    logger.warning("ASR startup batch warmup completed")
+    return model
 
 
 @asynccontextmanager
@@ -42,37 +69,94 @@ async def lifespan(application):
     words = [line.strip() for line in Path(os.environ["HOTWORDS_FILE"]).read_text(encoding="utf-8").splitlines() if line.strip()]
     application.state.context = "The following words may appear in the audio: " + ", ".join(words)
     application.state.hotword_count = len(words)
-    application.state.inference_lock = threading.Lock()
+    application.state.limits = Limits.from_env()
+    application.state.registry = UserRegistry(os.environ.get("ASR_USERS_FILE"))
+    application.state.answers = AnswerService.from_env()
+    await application.state.answers.start()
     application.state.model = load_model()
-    yield
+    def infer(batch):
+        if len(batch) == 1:
+            audio, context = (batch[0].samples, 16000), batch[0].context
+        else:
+            audio = [(job.samples, 16000) for job in batch]
+            context = [job.context for job in batch]
+        return application.state.model.transcribe(audio=audio, context=context, language=None)
+
+    application.state.scheduler = Scheduler(infer, application.state.limits)
+    try:
+        yield
+    finally:
+        await application.state.scheduler.close()
+        await application.state.answers.close()
 
 
 app = FastAPI(title="Qwen3-ASR local service", lifespan=lifespan)
 
 
-def authenticate(authorization: Annotated[str | None, Header()] = None):
-    if authorization is None or not hmac.compare_digest(authorization, "Bearer " + app.state.token):
+async def authenticate(authorization: Annotated[str | None, Header()] = None):
+    if authorization is None or not authorization.startswith("Bearer "):
         raise HTTPException(401, "Invalid API key")
+    digest = hashlib.sha256(authorization[7:].encode()).hexdigest()
+    if hmac.compare_digest(digest, hashlib.sha256(app.state.token.encode()).hexdigest()):
+        return "legacy"
+    try:
+        app.state.registry.refresh()
+    except (OSError, ValueError):
+        logger.exception("User registry cannot be loaded")
+        raise busy("user_registry_unavailable", "用户凭据配置暂不可用")
+    user_id = app.state.registry.keys.get(digest)
+    if user_id is None:
+        raise HTTPException(401, "Invalid API key")
+    return user_id
 
 
-@app.get("/health")
-def health():
-    return {"status": "ready", "model": MODEL_ID, "hotword_count": app.state.hotword_count}
+def _require_ai() -> AnswerService:
+    service = app.state.answers
+    if not service.ready:
+        raise HTTPException(503, {"code": "ai_unavailable", "message": "AI 服务未配置"})
+    return service
 
 
-@app.post("/v1/audio/transcriptions", dependencies=[Depends(authenticate)])
-async def transcribe(
-    file: Annotated[UploadFile, File()],
-    model: Annotated[str, Form(max_length=256)] = MODEL_ID,
-    response_format: Annotated[str, Form(max_length=20)] = "json",
-    prompt: Annotated[str, Form(max_length=4000)] = "",
-):
-    if model != MODEL_ID:
-        raise HTTPException(400, "Unsupported model")
-    if response_format != "json":
-        raise HTTPException(400, "Only response_format=json is supported")
-    data = await file.read(MAX_UPLOAD_BYTES + 1)
-    await file.close()
+def _require_context(service: AnswerService, user_id: str, context_id: str) -> AnswerContext:
+    context = service.contexts.get(user_id, context_id)
+    if context is None:
+        raise HTTPException(409, {"code": "answer_context_missing", "message": "回答上下文已失效，请重新上传"})
+    return context
+
+
+def _sse(event: dict) -> str:
+    return "data: " + json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n\n"
+
+
+async def _sse_body(events):
+    try:
+        async for event in events:
+            yield _sse(event)
+    except ClientGone:
+        return
+    finally:
+        # Propagate the close down the generator chain immediately instead of
+        # waiting for the async-generator finaliser.
+        await events.aclose()
+
+
+async def audio_answer_events(service, request, user_id, context, transcript, text):
+    """transcript -> queued -> start -> knowledge -> delta* -> done (or skipped)."""
+    inner = None
+    try:
+        yield transcript
+        if not text.strip():
+            yield {"type": "done", "skipped": True}
+            return
+        inner = answer_events(service, request, user_id, context, text)
+        async for event in inner:
+            yield event
+    finally:
+        if inner is not None:
+            await inner.aclose()
+
+
+def _read_samples(data: bytes):
     if not data or len(data) > MAX_UPLOAD_BYTES:
         raise HTTPException(400, "WAV must be nonempty and at most 2 MiB")
     try:
@@ -81,26 +165,133 @@ async def transcribe(
                 raise HTTPException(400, "Expected 16-bit PCM WAV")
             if audio.samplerate != 16000 or audio.channels != 1 or not 0 < audio.frames <= 16000 * 30:
                 raise HTTPException(400, "Expected 16 kHz mono WAV, duration at most 30 seconds")
-            samples = audio.read(dtype="float32")
+            return audio.read(dtype="float32")
     except (sf.LibsndfileError, ValueError) as error:
         raise HTTPException(400, "Invalid WAV audio") from error
+
+
+@app.get("/health")
+async def health():
+    service = app.state.answers
+    return {"status": "ready", "model": MODEL_ID, "hotword_count": app.state.hotword_count,
+            "scheduler": {"queued": app.state.scheduler.queued, "running": app.state.scheduler.running,
+                          "batch_size": app.state.limits.batch_size},
+            "ai": {"ready": service.ready, "model": service.model}}
+
+
+@app.get("/v1/asr/status")
+async def status(user_id: Annotated[str, Depends(authenticate)]):
+    return app.state.scheduler.snapshot(user_id, admin=user_id == "legacy")
+
+
+@app.post("/v1/answer-context")
+async def answer_context(payload: AnswerContextRequest, user_id: Annotated[str, Depends(authenticate)]):
+    service = _require_ai()
+    context = AnswerContext.build(user_id, payload)
+    service.contexts.put(context)
+    return {"contextId": context.context_id, "model": service.model,
+            "ready": service.ready, "chunkCount": len(context.chunks)}
+
+
+@app.post("/v1/answers")
+async def answers(payload: AnswerRequest, request: Request, user_id: Annotated[str, Depends(authenticate)]):
+    service = _require_ai()
+    context = _require_context(service, user_id, payload.contextId)
+    events = answer_events(service, request, user_id, context, payload.question)
+    return StreamingResponse(_sse_body(events), media_type="text/event-stream", headers=SSE_HEADERS)
+
+
+@app.post("/v1/audio/answers")
+async def audio_answers(
+    request: Request,
+    user_id: Annotated[str, Depends(authenticate)],
+    file: Annotated[UploadFile, File()],
+    context_id: Annotated[str, Form(alias="contextId", max_length=128)],
+    model: Annotated[str, Form(max_length=256)] = MODEL_ID,
+    response_format: Annotated[str, Form(max_length=20)] = "json",
+    prompt: Annotated[str, Form(max_length=4000)] = "",
+):
+    start = time.perf_counter()
+    service = _require_ai()
+    context = _require_context(service, user_id, context_id)
+    if model != MODEL_ID:
+        raise HTTPException(400, "Unsupported model")
+    if response_format != "json":
+        raise HTTPException(400, "Only response_format=json is supported")
+    data = await file.read(MAX_UPLOAD_BYTES + 1)
+    await file.close()
+    samples = _read_samples(data)
+    asr_context = app.state.context
+    if prompt.strip():
+        asr_context += "\n" + prompt.strip()
+
+    scheduler = app.state.scheduler
+    job = scheduler.enqueue(user_id, samples, asr_context, start)
+    try:
+        while True:
+            try:
+                response = await asyncio.wait_for(asyncio.shield(job.future), timeout=0.1)
+                break
+            except TimeoutError:
+                if await request.is_disconnected():
+                    scheduler.cancel(job)
+                    raise HTTPException(499, "Client disconnected")
+    except asyncio.CancelledError:
+        scheduler.cancel(job)
+        raise
+    result = response.pop("result")
+    transcript = {
+        "type": "transcript",
+        "text": result.text,
+        "elapsedMs": response["elapsed_ms"],
+        "requestId": response["request_id"],
+        "queueMs": response["queue_ms"],
+        "inferenceMs": response["inference_ms"],
+    }
+    return StreamingResponse(
+        _sse_body(audio_answer_events(service, request, user_id, context, transcript, result.text)),
+        media_type="text/event-stream", headers=SSE_HEADERS)
+
+
+@app.post("/v1/audio/transcriptions")
+async def transcribe(
+    request: Request,
+    user_id: Annotated[str, Depends(authenticate)],
+    file: Annotated[UploadFile, File()],
+    model: Annotated[str, Form(max_length=256)] = MODEL_ID,
+    response_format: Annotated[str, Form(max_length=20)] = "json",
+    prompt: Annotated[str, Form(max_length=4000)] = "",
+):
+    start = time.perf_counter()
+    if model != MODEL_ID:
+        raise HTTPException(400, "Unsupported model")
+    if response_format != "json":
+        raise HTTPException(400, "Only response_format=json is supported")
+    data = await file.read(MAX_UPLOAD_BYTES + 1)
+    await file.close()
+    samples = _read_samples(data)
     context = app.state.context
     if prompt.strip():
         context += "\n" + prompt.strip()
 
-    def infer():
-        with app.state.inference_lock:
-            return app.state.model.transcribe(audio=(samples, 16000), context=context, language=None)[0]
-
-    start = time.perf_counter()
+    scheduler = app.state.scheduler
+    job = scheduler.enqueue(user_id, samples, context, start)
     try:
-        result = await run_in_threadpool(infer)
-    except Exception as error:
-        logger.exception("ASR inference failed")
-        raise HTTPException(500, "ASR inference failed; inspect the service log") from error
+        while True:
+            try:
+                response = await asyncio.wait_for(asyncio.shield(job.future), timeout=0.1)
+                break
+            except TimeoutError:
+                if await request.is_disconnected():
+                    scheduler.cancel(job)
+                    raise HTTPException(499, "Client disconnected")
+    except asyncio.CancelledError:
+        scheduler.cancel(job)
+        raise
+    result = response.pop("result")
     return {
         "text": result.text,
         "language": result.language,
-        "elapsed_ms": round((time.perf_counter() - start) * 1000),
+        **response,
         "context_sha256": hashlib.sha256(context.encode()).hexdigest(),
     }

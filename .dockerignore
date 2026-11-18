@@ -3,3 +3,8 @@ models
 logs
 __pycache__
 *.pyc
+users/
+credentials/
+.updates/
+backups/
+*.zip

@@ -2,17 +2,26 @@ name: interview-qwen3-asr
 services:
   asr:
     build: .
-    image: interview-qwen3-asr:0.1.0-cu128
+    image: interview-qwen3-asr:0.2.0-answers-cu128
     restart: unless-stopped
     env_file: .env
     environment:
       MODEL_PATH: /models/Qwen3-ASR-1.7B
       HOTWORDS_FILE: /app/hotwords.txt
+      ASR_USERS_FILE: /app/users/registry.json
+      ASR_BATCH_SIZE: ${ASR_BATCH_SIZE:-32}
+      ASR_BATCH_WAIT_MS: ${ASR_BATCH_WAIT_MS:-20}
+      ASR_QUEUE_TIMEOUT_MS: ${ASR_QUEUE_TIMEOUT_MS:-3000}
+      ASR_MAX_PENDING: ${ASR_MAX_PENDING:-50}
+      ASR_MAX_PER_USER: ${ASR_MAX_PER_USER:-2}
+      ASR_MAX_AUDIO_SECONDS: ${ASR_MAX_AUDIO_SECONDS:-1500}
+      ASR_BATCH_AUDIO_SECONDS: ${ASR_BATCH_AUDIO_SECONDS:-180}
     ports:
       - "${ASR_BIND_HOST:-127.0.0.1}:${ASR_PORT:-18085}:8000"
     volumes:
       - ./models:/models:ro
       - ./hotwords.txt:/app/hotwords.txt:ro
+      - ./users:/app/users:ro
     read_only: true
     tmpfs:
       - /tmp:size=1g,mode=1777

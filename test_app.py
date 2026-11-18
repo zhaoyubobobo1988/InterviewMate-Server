@@ -1,4 +1,7 @@
 import io
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -19,7 +22,9 @@ class TranscriptionContractTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         words = Path(self.tmp.name) / "words.txt"
         words.write_text("MySQL\nRedis\n", encoding="utf-8")
-        self.env = patch.dict(os.environ, {"ASR_API_KEY": "test-secret", "HOTWORDS_FILE": str(words)})
+        self.registry = Path(self.tmp.name) / "registry.json"
+        self.registry.write_text(json.dumps({"users": [{"user_id": "alice", "key_sha256": hashlib.sha256(b"alice-secret").hexdigest(), "enabled": True}]}))
+        self.env = patch.dict(os.environ, {"ASR_API_KEY": "test-secret", "HOTWORDS_FILE": str(words), "ASR_USERS_FILE": str(self.registry)})
         self.env.start()
         self.addCleanup(self.env.stop)
         self.engine = SimpleNamespace(transcribe=lambda **kwargs: [SimpleNamespace(text="你了解 MySQL 吗？", language="Chinese")])
@@ -54,6 +59,37 @@ class TranscriptionContractTests(unittest.TestCase):
         self.assertIn("MySQL", calls[0]["context"])
         self.assertIn("PostgreSQL", calls[0]["context"])
         self.assertEqual(calls[0]["audio"][1], 16000)
+        self.assertEqual(response.json()["batch_size"], 1)
+        self.assertGreaterEqual(response.json()["queue_ms"], 0)
+        self.assertEqual(len(response.json()["request_id"]), 32)
+
+    def test_personal_key_and_disable_work_without_model_restart(self):
+        self.assertEqual(self.request(token="alice-secret").status_code, 200)
+        self.registry.write_text('{"users": []}')
+        self.assertEqual(self.request(token="alice-secret").status_code, 401)
+        self.assertEqual(self.request().status_code, 200)
+
+    def test_user_cannot_read_other_user_counts(self):
+        personal = self.client.get("/v1/asr/status", headers={"Authorization": "Bearer alice-secret"})
+        self.assertEqual(personal.status_code, 200)
+        self.assertNotIn("users_outstanding", personal.json())
+        admin = self.client.get("/v1/asr/status", headers={"Authorization": "Bearer test-secret"})
+        self.assertIn("users_outstanding", admin.json())
+
+    def test_two_authenticated_http_requests_keep_personal_contexts(self):
+        def infer(**kwargs):
+            contexts = kwargs["context"] if isinstance(kwargs["context"], list) else [kwargs["context"]]
+            return [SimpleNamespace(text=context, language="Chinese") for context in contexts]
+
+        self.engine.transcribe = infer
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(self.request, token=token, prompt=term) for token, term in [("test-secret", "CNC"), ("alice-secret", "PostgreSQL")]]
+            responses = [future.result(timeout=3) for future in futures]
+        self.assertTrue(all(response.status_code == 200 for response in responses))
+        self.assertIn("CNC", responses[0].json()["text"])
+        self.assertNotIn("PostgreSQL", responses[0].json()["text"])
+        self.assertIn("PostgreSQL", responses[1].json()["text"])
+        self.assertNotIn("CNC", responses[1].json()["text"])
 
     def test_invalid_key_is_rejected(self):
         self.assertEqual(self.request(token="wrong").status_code, 401)
