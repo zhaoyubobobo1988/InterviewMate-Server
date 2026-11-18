@@ -5,7 +5,7 @@ FROM interview-qwen3-asr:0.1.0-cu128
 # Only application code changes; CUDA, torch and the model are inherited untouched.
 # --chown is required: the runtime user is 1004 and COPY would otherwise leave
 # root-owned 0600 files that the service cannot read.
-COPY --chown=1004:1004 answers.py app.py scheduler.py users.py test_app.py test_scheduler.py test_users.py test_answers.py /app/
+COPY --chown=1004:1004 answers.py app.py scheduler.py users.py vllm_backend.py test_app.py test_scheduler.py test_users.py test_answers.py /app/
 RUN chmod 0644 /app/*.py
 
 USER 1004:1004

@@ -9,7 +9,7 @@ COPY gpu-wheels.txt .
 RUN pip install --index-url https://pypi.tuna.tsinghua.edu.cn/simple -r gpu-wheels.txt
 COPY requirements.txt .
 RUN pip install --index-url https://pypi.tuna.tsinghua.edu.cn/simple -r requirements.txt
-COPY --chown=1004:1004 app.py answers.py scheduler.py users.py test_app.py test_scheduler.py test_users.py test_answers.py ./
+COPY --chown=1004:1004 app.py answers.py scheduler.py users.py vllm_backend.py test_app.py test_scheduler.py test_users.py test_answers.py ./
 RUN chmod 0644 /app/*.py
 ENV HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HOME=/tmp/huggingface HOME=/tmp OMP_NUM_THREADS=4 MKL_NUM_THREADS=4
 USER 1004:1004

@@ -6,7 +6,7 @@ import json
 import logging
 import os
 import time
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Annotated
 
@@ -22,7 +22,7 @@ from answers import (
     ClientGone,
     answer_events,
 )
-from scheduler import Limits, Scheduler, busy
+from scheduler import ContinuousScheduler, Limits, Scheduler, busy
 from users import UserRegistry
 
 MODEL_ID = "Qwen/Qwen3-ASR-1.7B"
@@ -71,23 +71,40 @@ async def lifespan(application):
     application.state.hotword_count = len(words)
     application.state.limits = Limits.from_env()
     application.state.registry = UserRegistry(os.environ.get("ASR_USERS_FILE"))
+    backend = os.environ.get("ASR_BACKEND", "transformers")
+    if backend not in {"transformers", "vllm"}:
+        raise ValueError("ASR_BACKEND must be transformers or vllm")
+    application.state.backend = backend
     application.state.answers = AnswerService.from_env()
-    await application.state.answers.start()
-    application.state.model = load_model()
-    def infer(batch):
-        if len(batch) == 1:
-            audio, context = (batch[0].samples, 16000), batch[0].context
-        else:
-            audio = [(job.samples, 16000) for job in batch]
-            context = [job.context for job in batch]
-        return application.state.model.transcribe(audio=audio, context=context, language=None)
+    async with AsyncExitStack() as resources:
+        await application.state.answers.start()
+        resources.push_async_callback(application.state.answers.close)
+        if backend == "vllm":
+            import numpy as np
+            from vllm_backend import VllmASR
 
-    application.state.scheduler = Scheduler(infer, application.state.limits)
-    try:
+            model = VllmASR(
+                os.environ["MODEL_PATH"],
+                max_num_seqs=application.state.limits.batch_size,
+                gpu_memory_utilization=float(os.environ.get("ASR_VLLM_GPU_MEMORY_UTILIZATION", "0.28")),
+            )
+            resources.callback(model.close)
+            await model.transcribe(np.zeros(16000, dtype=np.float32), application.state.context, "warmup")
+            application.state.scheduler = ContinuousScheduler(model.transcribe, application.state.limits)
+        else:
+            model = load_model()
+
+            def infer(batch):
+                if len(batch) == 1:
+                    audio, context = (batch[0].samples, 16000), batch[0].context
+                else:
+                    audio = [(job.samples, 16000) for job in batch]
+                    context = [job.context for job in batch]
+                return model.transcribe(audio=audio, context=context, language=None)
+
+            application.state.scheduler = Scheduler(infer, application.state.limits)
+        resources.push_async_callback(application.state.scheduler.close)
         yield
-    finally:
-        await application.state.scheduler.close()
-        await application.state.answers.close()
 
 
 app = FastAPI(title="Qwen3-ASR local service", lifespan=lifespan)
@@ -173,7 +190,8 @@ def _read_samples(data: bytes):
 @app.get("/health")
 async def health():
     service = app.state.answers
-    return {"status": "ready", "model": MODEL_ID, "hotword_count": app.state.hotword_count,
+    return {"status": "ready", "model": MODEL_ID, "backend": app.state.backend,
+            "hotword_count": app.state.hotword_count,
             "scheduler": {"queued": app.state.scheduler.queued, "running": app.state.scheduler.running,
                           "batch_size": app.state.limits.batch_size},
             "ai": {"ready": service.ready, "model": service.model}}

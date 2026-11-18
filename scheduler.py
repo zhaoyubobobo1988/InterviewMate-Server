@@ -1,4 +1,4 @@
-"""One model executor, bounded per-user queues, and request-local batches."""
+"""Bounded per-user queues for fixed batches or continuous inference."""
 
 import asyncio
 from collections import Counter, OrderedDict, deque
@@ -108,6 +108,7 @@ class Scheduler:
         self.queued -= 1
         job.timer.cancel()
         self._release(job)
+        self.wake.set()
 
     def _expire(self, job):
         if job.state != "queued":
@@ -126,15 +127,15 @@ class Scheduler:
         # Running GPU work keeps its capacity until the actual call returns.
         job.future.cancel()
 
-    def _batch(self):
+    def _take(self, slots, audio_budget):
         batch, seconds = [], 0.0
-        while self.queues and len(batch) < self.limits.batch_size:
+        while self.queues and len(batch) < slots:
             user_id = next(iter(self.queues))
             job = self.queues[user_id][0]
             if (time.perf_counter() - job.queued_at) * 1000 >= self.limits.queue_timeout_ms:
                 self._expire(job)
                 continue
-            if batch and seconds + job.seconds > self.limits.batch_audio_seconds:
+            if seconds + job.seconds > audio_budget:
                 break
             jobs = self.queues.pop(user_id)
             jobs.popleft()
@@ -148,6 +149,26 @@ class Scheduler:
             seconds += job.seconds
             batch.append(job)
         return batch
+
+    def _complete(self, job, result, inference_ms, batch_size):
+        self.counts["processed"] += 1
+        if not job.future.done():
+            self.counts["completed"] += 1
+            job.future.set_result({
+                "result": result, "request_id": job.request_id,
+                "queue_ms": round(job.queue_ms),
+                "inference_ms": round(inference_ms), "batch_size": batch_size,
+                "elapsed_ms": round((time.perf_counter() - job.started_at) * 1000),
+            })
+        else:
+            self.counts["abandoned"] += 1
+        logger.info("ASR request=%s user=%s batch=%d audio_s=%.2f queue_ms=%.1f inference_ms=%.1f abandoned=%s",
+                    job.request_id, job.user_id, batch_size, job.seconds, job.queue_ms, inference_ms, job.future.cancelled())
+
+    def _fail(self, job):
+        self.counts["failed"] += 1
+        if not job.future.done():
+            job.future.set_exception(busy("inference_failed", "语音识别执行失败", 500))
 
     def _execute(self, batch):
         started = time.perf_counter()
@@ -164,33 +185,19 @@ class Scheduler:
                 break
             if self.queues and self.limits.batch_wait_ms:
                 await asyncio.sleep(self.limits.batch_wait_ms / 1000)
-            batch = self._batch()
+            batch = self._take(self.limits.batch_size, self.limits.batch_audio_seconds)
             if not batch:
                 continue
             try:
                 results, inference_ms = await run_in_threadpool(self._execute, batch)
             except Exception:
                 logger.exception("ASR batch inference failed")
-                self.counts["failed"] += len(batch)
                 for job in batch:
-                    if not job.future.done():
-                        job.future.set_exception(busy("inference_failed", "语音识别执行失败", 500))
+                    self._fail(job)
             else:
                 self.counts["batches"] += 1
-                self.counts["processed"] += len(batch)
                 for job, result in zip(batch, results):
-                    if not job.future.done():
-                        self.counts["completed"] += 1
-                        job.future.set_result({
-                            "result": result, "request_id": job.request_id,
-                            "queue_ms": round(job.queue_ms),
-                            "inference_ms": round(inference_ms), "batch_size": len(batch),
-                            "elapsed_ms": round((time.perf_counter() - job.started_at) * 1000),
-                        })
-                    else:
-                        self.counts["abandoned"] += 1
-                    logger.info("ASR request=%s user=%s batch=%d audio_s=%.2f queue_ms=%.1f inference_ms=%.1f abandoned=%s",
-                                job.request_id, job.user_id, len(batch), job.seconds, job.queue_ms, inference_ms, job.future.cancelled())
+                    self._complete(job, result, inference_ms, len(batch))
             finally:
                 for job in batch:
                     self.running -= 1
@@ -219,3 +226,39 @@ class Scheduler:
                     job.future.set_exception(busy("service_stopping", "语音服务正在停止"))
         self.wake.set()
         await self.worker
+
+
+class ContinuousScheduler(Scheduler):
+    """Keep engine slots filled and complete each request as it finishes."""
+
+    def __init__(self, infer, limits):
+        self.active = {}
+        super().__init__(infer, limits)
+
+    async def _run(self):
+        while not self.closing:
+            await self.wake.wait()
+            self.wake.clear()
+            if self.closing:
+                break
+            slots = self.limits.batch_size - self.running
+            audio_budget = self.limits.batch_audio_seconds - sum(job.seconds for job in self.active)
+            for job in self._take(slots, audio_budget):
+                self.active[job] = asyncio.create_task(self._transcribe(job))
+        await asyncio.gather(*self.active.values())
+
+    async def _transcribe(self, job):
+        started = time.perf_counter()
+        try:
+            result = await self.infer(job.samples, job.context, job.request_id)
+        except Exception:
+            logger.exception("ASR inference failed for request=%s", job.request_id)
+            self._fail(job)
+        else:
+            # Each engine submission carries one audio and has its own result.
+            self._complete(job, result, (time.perf_counter() - started) * 1000, batch_size=1)
+        finally:
+            del self.active[job]
+            self.running -= 1
+            self._release(job)
+            self.wake.set()

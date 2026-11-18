@@ -31,7 +31,7 @@ docker compose logs --tail 60 asr
 
 ## API
 
-- `GET /health`：返回就绪状态和公共热词数量，不执行转写。
+- `GET /health` 返回就绪状态、推理后端和公共热词数量。
 - `POST /v1/audio/transcriptions`：使用 `Authorization: Bearer <服务密钥>`。
 - multipart 字段：`file`、`model=Qwen/Qwen3-ASR-1.7B`、`response_format=json`。
 - 音频：16 kHz、单声道、PCM16 WAV，最多 30 秒、2 MiB。
@@ -82,3 +82,39 @@ registry.json 只保存摘要与启用状态；通过临时文件原子替换，
 当前版本支持识别后直接调用 DeepSeek，以及手动文字提问的 SSE 回答。部署时在私有 `.env` 填写 `AI_API_KEY`、`AI_API_BASE_URL`、`AI_MODEL`；留空密钥可继续仅使用ASR。客户端使用个人服务密钥，供应商密钥留在服务器。
 
 新接口：`/v1/answer-context`、`/v1/answers`、`/v1/audio/answers`。上下文和回答锁按身份隔离，须使用单worker；完整协议、迁移记录与验证见 [服务端回答](../../docs/server-answers.md)。后端检查命令为 `python -m unittest -v test_app test_scheduler test_users test_answers`（mock模型，无GPU亦可）。
+
+## vLLM 连续批处理
+
+默认启动使用 Transformers。叠加 `compose.vllm.yaml` 可选用 vLLM 0.14.0。该版本与 qwen-asr 0.0.6 配套，镜像沿用本地权重，包含 Triton 初始化所需的编译器。两个后端都使用现有的转写、语音回答和个人热词接口。
+
+请求按用户轮转进入队列。vLLM 后端有空位时立即提交音频，每条识别完成后单独返回并释放位置。`ASR_VLLM_MAX_SEQS` 默认 4，同时限制应用放行的请求数和引擎序列数。`ASR_BATCH_AUDIO_SECONDS` 限制正在识别的音频合计时长，排队超时以及全局、每用户限额沿用现有配置。`ASR_BATCH_WAIT_MS` 供 Transformers 的固定批次使用。
+
+vLLM 设 `ASR_VLLM_GPU_MEMORY_UTILIZATION=0.28`，用于模型、推理以及 KV 缓存的显存预算。按 A40 实测值，隔离引擎使整卡显存峰值从 5,691 MiB 增至 18,644 MiB。引擎单步最多处理 4096 个 token，长提示词可分段预填充。vLLM 转写响应的 `batch_size=1` 表示一次给引擎提交一条音频。使用 `/health.scheduler.running` 观察当前处理中的请求数。 [vLLM 调优文档](https://docs.vllm.ai/en/v0.14.0/configuration/optimization/)
+
+准备好上文的模型与 `.env` 后，在服务目录构建镜像。切换部署时 `up` 会重建 `asr` 容器。
+
+```sh
+docker compose build asr
+docker compose -f compose.yaml -f compose.vllm.yaml config --quiet
+docker compose -f compose.yaml -f compose.vllm.yaml build asr
+docker compose -f compose.yaml -f compose.vllm.yaml up -d --no-deps --no-build asr
+```
+
+就绪后 `GET /health` 返回 `backend: vllm`。需要切回固定批次时，用基础配置执行 `docker compose -f compose.yaml up -d --no-deps --no-build asr`。
+
+### 复跑混合音长
+
+将至少五条不同的 30 秒、16 kHz 单声道 PCM16 WAV 放到测试目录。脚本从五条录音分别截取 5、10、20、30、5 秒，先同时提交前四条，再在第一条 5 秒音频返回后补发第五条。每条的调度、首尾 token 和返回时间写入 JSON。 [合成音频准备](../../docs/asr-computer-50x30s-inputs.md)
+
+```sh
+AUDIO_DIR=/absolute/path/to/synthetic-wavs
+mkdir -p logs
+docker compose -f compose.yaml -f compose.vllm.yaml run -T --rm --no-deps \
+  -v "$AUDIO_DIR:/audio:ro" asr sh -c '
+    python /app/bench_vllm.py --model /models/Qwen3-ASR-1.7B \
+      --input /audio --output /tmp/vllm-continuous.json >&2 &&
+    cat /tmp/vllm-continuous.json
+  ' > logs/vllm-continuous.json
+```
+
+2026-11-18 在 测试 GPU 上，从引擎内提交开始计时，三轮共 15 条均正常返回。第一轮依次在 282、488、574、881、1211 ms 返回，对应原始 5 秒、10 秒、补发 5 秒、20 秒、30 秒。补发 5 秒与原始 30 秒共享 21 次引擎迭代，先于原始 20 秒和 30 秒返回。该结果适用于这组预加载合成音频和 4 个并发位置。

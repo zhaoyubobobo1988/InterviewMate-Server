@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import unittest
 
 from fastapi import HTTPException
-from scheduler import Limits, Scheduler
+from scheduler import ContinuousScheduler, Limits, Scheduler
 
 
 class SchedulerTests(unittest.IsolatedAsyncioTestCase):
@@ -153,6 +153,64 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(HTTPException) as error:
             await self.enqueue(scheduler, "a", "invalid").future
         self.assertEqual(error.exception.status_code, 500)
+
+    async def test_continuous_refills_as_soon_as_one_request_finishes(self):
+        seconds = {"A": 5, "B": 10, "C": 20, "D": 30, "E": 5}
+        started = {label: asyncio.Event() for label in seconds}
+        finish = {label: asyncio.Event() for label in seconds}
+        self.gates.extend(finish.values())
+
+        async def infer(_samples, context, _request_id):
+            started[context].set()
+            await finish[context].wait()
+            return SimpleNamespace(text=context, language="Chinese")
+
+        scheduler = ContinuousScheduler(infer, Limits(batch_size=4, batch_audio_seconds=65, queue_timeout_ms=2000))
+        self.schedulers.append(scheduler)
+        jobs = {label: self.enqueue(scheduler, label, label, duration) for label, duration in seconds.items()}
+        await asyncio.wait_for(asyncio.gather(*(started[label].wait() for label in "ABCD")), 1)
+        self.assertEqual(scheduler.running, 4)
+        self.assertEqual(scheduler.queued, 1)
+        self.assertFalse(started["E"].is_set())
+
+        finish["A"].set()
+        self.assertEqual((await asyncio.wait_for(jobs["A"].future, 1))["result"].text, "A")
+        await asyncio.wait_for(started["E"].wait(), 1)
+        finish["E"].set()
+        self.assertEqual((await asyncio.wait_for(jobs["E"].future, 1))["result"].text, "E")
+        self.assertTrue(all(not jobs[label].future.done() for label in "BCD"))
+        for label in "BCD":
+            finish[label].set()
+        await asyncio.wait_for(asyncio.gather(*(jobs[label].future for label in "BCD")), 1)
+        self.assertEqual(scheduler.snapshot()["outstanding_audio_seconds"], 0)
+
+    async def test_continuous_respects_audio_budget_and_releases_failed_slot(self):
+        started = asyncio.Event()
+        release = asyncio.Event()
+        self.gates.append(release)
+
+        async def infer(_samples, context, _request_id):
+            if context == "long":
+                started.set()
+                await release.wait()
+                raise RuntimeError("expected engine failure")
+            return SimpleNamespace(text=context, language="Chinese")
+
+        scheduler = ContinuousScheduler(infer, Limits(batch_size=4, batch_audio_seconds=30, queue_timeout_ms=2000))
+        self.schedulers.append(scheduler)
+        long = self.enqueue(scheduler, "a", "long", 30)
+        short = self.enqueue(scheduler, "b", "short", 5)
+        await asyncio.wait_for(started.wait(), 1)
+        self.assertEqual(scheduler.running, 1)
+        self.assertEqual(scheduler.queued, 1)
+
+        release.set()
+        with self.assertRaises(HTTPException) as error:
+            await asyncio.wait_for(long.future, 1)
+        self.assertEqual(error.exception.detail["code"], "inference_failed")
+        result = await asyncio.wait_for(short.future, 1)
+        self.assertEqual(result["result"].text, "short")
+        self.assertEqual(scheduler.snapshot()["outstanding_audio_seconds"], 0)
 
 
 if __name__ == "__main__":

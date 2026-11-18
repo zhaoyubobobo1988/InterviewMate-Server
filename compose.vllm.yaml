@@ -1,0 +1,9 @@
+services:
+  asr:
+    build:
+      dockerfile: Dockerfile.vllm
+    image: interview-qwen3-asr:0.3.0-vllm014-cu128
+    environment:
+      ASR_BACKEND: vllm
+      ASR_BATCH_SIZE: ${ASR_VLLM_MAX_SEQS:-4}
+      ASR_VLLM_GPU_MEMORY_UTILIZATION: ${ASR_VLLM_GPU_MEMORY_UTILIZATION:-0.28}

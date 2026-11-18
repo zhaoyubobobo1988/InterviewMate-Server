@@ -4,10 +4,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from fastapi.testclient import TestClient
 import numpy as np
@@ -109,6 +110,49 @@ class TranscriptionContractTests(unittest.TestCase):
 
         self.engine.transcribe = broken
         self.assertEqual(self.request().status_code, 500)
+
+
+class ContinuousBackendContractTests(unittest.TestCase):
+    def test_vllm_backend_uses_the_authenticated_wav_route_and_hotwords(self):
+        model = SimpleNamespace(
+            transcribe=AsyncMock(return_value=SimpleNamespace(text="请解释 PostgreSQL。", language="Chinese")),
+            close=Mock(),
+        )
+        factory = Mock(return_value=model)
+        content = io.BytesIO()
+        sf.write(content, np.zeros(16000, dtype=np.float32), 16000, format="WAV", subtype="PCM_16")
+        with tempfile.TemporaryDirectory() as directory:
+            words = Path(directory) / "words.txt"
+            words.write_text("MySQL\n", encoding="utf-8")
+            with (
+                patch.dict(os.environ, {
+                    "ASR_API_KEY": "test-secret",
+                    "ASR_BACKEND": "vllm",
+                    "ASR_USERS_FILE": "",
+                    "HOTWORDS_FILE": str(words),
+                    "MODEL_PATH": "/models/Qwen3-ASR-1.7B",
+                }),
+                patch.dict(sys.modules, {"vllm_backend": SimpleNamespace(VllmASR=factory)}),
+                TestClient(service.app) as client,
+            ):
+                self.assertEqual(client.get("/health").json()["backend"], "vllm")
+                response = client.post(
+                    "/v1/audio/transcriptions",
+                    headers={"Authorization": "Bearer test-secret"},
+                    files={"file": ("speech.wav", content.getvalue(), "audio/wav")},
+                    data={"prompt": "PostgreSQL"},
+                )
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(body["text"], "请解释 PostgreSQL。")
+        self.assertEqual(body["batch_size"], 1)
+        self.assertEqual(model.transcribe.await_count, 2)
+        samples, context, request_id = model.transcribe.await_args.args
+        self.assertEqual(len(samples), 16000)
+        self.assertIn("MySQL", context)
+        self.assertIn("PostgreSQL", context)
+        self.assertEqual(request_id, body["request_id"])
+        model.close.assert_called_once()
 
 
 if __name__ == "__main__":
