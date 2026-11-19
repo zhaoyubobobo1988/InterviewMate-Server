@@ -1,6 +1,6 @@
 # 服务端识别与回答
 
-更新：2026-11-18，时间口径为北京时间。项目目录为 `./InterviewMate`。
+本文记录 2026-11-18 的部署和验收，时间为北京时间。Windows 端验收脚本位于桌面客户端仓库。[客户端仓库](https://github.com/zhaoyubobobo1988/InterviewMate)
 
 ## 当前流程
 

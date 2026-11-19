@@ -9,7 +9,7 @@
 新增个人 API Key、按人及全局未完成请求限制、音频总量限制、排队超时、取消时的资源计数及耗时字段。音频格式、模型名和 text 字段保持不变，原服务 Key 实测仍可用。
 
 
-## 当前生效配置
+## 本次部署的生效配置
 
 | 配置 | 生效值 |
 | --- | --- |
@@ -60,4 +60,4 @@
 
 同一 Key 的多个连接共享一个身份和限额。管理员可以用 `users.py` 逐个停用个人 Key。原服务 Key 身份为 legacy，可查看全部用户的未完成计数。注册表只存摘要。
 
-客户端错误提示改动位于本仓库 src/core.cjs，没有替换原 interview-workbench 目录中正在运行的桌面程序。旧客户端仍可按原协议访问更新后的服务。
+客户端错误提示的改动位于桌面项目的 `src/core.cjs`。原 `interview-workbench` 中的桌面程序在这次部署后仍可按原协议访问服务。[客户端源码](https://github.com/zhaoyubobobo1988/InterviewMate/blob/main/src/core.cjs)
