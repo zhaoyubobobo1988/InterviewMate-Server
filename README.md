@@ -1,6 +1,6 @@
-# Qwen3-ASR-1.7B 语音识别服务
+# InterviewMate Server
 
-独立的 GPU 语音转写服务，供 InterviewMate 或其他兼容客户端调用。服务代码不包含模型权重、真实密钥或特定服务器的 GPU UUID。
+独立部署的 Python 服务，提供 Qwen3-ASR-1.7B GPU 转写、按用户调度和流式 AI 回答。Windows 桌面程序通过 HTTP 调用。 [InterviewMate 客户端](https://github.com/zhaoyubobobo1988/InterviewMate)
 
 ## 环境
 
@@ -19,7 +19,7 @@ mkdir -p users
 test -f users/registry.json || printf '{"users": []}\n' > users/registry.json
 sh download.sh
 sh build.sh
-docker compose run --rm --no-deps asr python -m unittest -v test_app test_scheduler test_users
+docker compose run --rm --no-deps asr python -m unittest -v test_app test_scheduler test_users test_answers
 docker compose up -d
 docker compose ps
 docker compose logs --tail 60 asr
@@ -56,7 +56,7 @@ docker compose logs --tail 60 asr
 
 当前 Compose 部署参数为每人执行与排队合计最多 2 条，全局最多 50 条及 1500 秒音频。等待开始识别最多 3000 ms，超时返回 `503 / queue_deadline_exceeded`；个人超额返回 `429 / user_limit`，全局满载返回 `503 / server_busy`。这些值是部署配置，不构成端到端延迟或支持人数的承诺。已经开始的计算在客户端断开后仍计入容量，直到真实执行完成。
 
-服务启动时会用无声短音频预热批量推理路径，成功后才进入 ready。2026-11-18 为对比 50 条 30 秒音频，部署配置从 1000 ms 排队、90 秒在途、30 秒每批预算调整为 3000 / 1500 / 120。源码 `Limits` 的独立启动回退值仍为 500 ms、90 秒与 30 秒；当前部署值由环境变量明确传入，应以运行时 `/v1/asr/status` 为准。之前的部署过程见 [部署记录](../../docs/multiuser-asr-deployment.md)，调整前结果见 [50 × 30 秒测试](../../docs/asr-50x30s-load-test-20261118.md)。
+服务启动时会用无声短音频预热批量推理路径，成功后才进入 ready。2026-11-18 为对比 50 条 30 秒音频，部署配置从 1000 ms 排队、90 秒在途、30 秒每批预算调整为 3000 / 1500 / 120。源码 `Limits` 的独立启动回退值仍为 500 ms、90 秒与 30 秒；当前部署值由环境变量明确传入，应以运行时 `/v1/asr/status` 为准。之前的部署过程见 [部署记录](docs/multiuser-asr-deployment.md)，调整前结果见 [50 × 30 秒测试](https://github.com/zhaoyubobobo1988/InterviewMate/blob/main/docs/asr-50x30s-load-test-20261118.md)。
 
 原来的 `ASR_API_KEY` 保持可用，身份为 `legacy`。所有使用同一 Key 的电脑共享这个身份及限额；需要按人管理时，每人必须使用独立 Key。不能通过提交一个 user_id 字段冒充其他用户。
 
@@ -76,12 +76,12 @@ registry.json 只保存摘要与启用状态；通过临时文件原子替换，
 
 修改公共词表后执行 `docker compose restart asr`。停止服务使用 `docker compose down`，该命令不删除模型。
 
-桌面客户端已配置该服务后，可在仓库根目录运行 `node server/qwen-asr/verify_client.cjs` 测试健康、鉴权和两条自拟合成音频；这会实际调用识别服务。
+桌面客户端配置服务地址和密钥后，在客户端仓库运行 `node scripts/verify-asr-client.cjs`，用两条合成音频验证鉴权和实际转写。
 ## 服务端回答
 
 当前版本支持识别后直接调用 DeepSeek，以及手动文字提问的 SSE 回答。部署时在私有 `.env` 填写 `AI_API_KEY`、`AI_API_BASE_URL`、`AI_MODEL`；留空密钥可继续仅使用ASR。客户端使用个人服务密钥，供应商密钥留在服务器。
 
-新接口：`/v1/answer-context`、`/v1/answers`、`/v1/audio/answers`。上下文和回答锁按身份隔离，须使用单worker；完整协议、迁移记录与验证见 [服务端回答](../../docs/server-answers.md)。后端检查命令为 `python -m unittest -v test_app test_scheduler test_users test_answers`（mock模型，无GPU亦可）。
+服务端回答使用 `/v1/answer-context`、`/v1/answers`、`/v1/audio/answers`。单个 Uvicorn worker 按鉴权身份隔离上下文和回答锁。 [接口协议与验收记录](docs/server-answers.md)
 
 ## vLLM 连续批处理
 
@@ -106,7 +106,7 @@ docker compose -f compose.yaml -f compose.vllm.yaml up -d --no-deps --no-build a
 
 ### 复跑混合音长
 
-将至少五条不同的 30 秒、16 kHz 单声道 PCM16 WAV 放到测试目录。脚本从五条录音分别截取 5、10、20、30、5 秒，先同时提交前四条，再在第一条 5 秒音频返回后补发第五条。每条的调度、首尾 token 和返回时间写入 JSON。 [合成音频准备](../../docs/asr-computer-50x30s-inputs.md)
+将至少五条不同的 30 秒、16 kHz 单声道 PCM16 WAV 放到测试目录。脚本从五条录音分别截取 5、10、20、30、5 秒，先同时提交前四条，再在第一条 5 秒音频返回后补发第五条。每条的调度、首尾 token 和返回时间写入 JSON。 [合成音频准备](https://github.com/zhaoyubobobo1988/InterviewMate/blob/main/docs/asr-computer-50x30s-inputs.md)
 
 ```sh
 AUDIO_DIR=/absolute/path/to/synthetic-wavs
