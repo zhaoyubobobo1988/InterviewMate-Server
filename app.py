@@ -1,7 +1,6 @@
 import asyncio
 import hashlib
 import hmac
-import io
 import json
 import logging
 import os
@@ -13,6 +12,7 @@ from typing import Annotated
 import soundfile as sf
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.responses import StreamingResponse
+from starlette.concurrency import run_in_threadpool
 
 from answers import (
     AnswerContext,
@@ -174,18 +174,50 @@ async def audio_answer_events(service, request, user_id, context, transcript, te
             await inner.aclose()
 
 
-def _read_samples(data: bytes):
-    if not data or len(data) > MAX_UPLOAD_BYTES:
-        raise HTTPException(400, "WAV must be nonempty and at most 15 MiB")
+async def _submit_audio(file, user_id, context, started_at):
+    scheduler = app.state.scheduler
+    job = None
     try:
-        with sf.SoundFile(io.BytesIO(data)) as audio:
-            if audio.format not in ("WAV", "WAVEX") or audio.subtype != "PCM_16":
-                raise HTTPException(400, "Expected 16-bit PCM WAV")
-            if audio.samplerate != 16000 or audio.channels != 1 or not 0 < audio.frames <= 16000 * MAX_AUDIO_SECONDS:
-                raise HTTPException(400, "Expected 16 kHz mono WAV, duration at most 300 seconds")
-            return audio.read(dtype="float32")
+        try:
+            if not file.size or file.size > MAX_UPLOAD_BYTES:
+                raise HTTPException(400, "WAV must be nonempty and at most 15 MiB")
+            # Keep uploads backed by temporary files while waiting for capacity.
+            await run_in_threadpool(file.file.rollover)
+            with sf.SoundFile(file.file) as audio:
+                if audio.format not in ("WAV", "WAVEX") or audio.subtype != "PCM_16":
+                    raise HTTPException(400, "Expected 16-bit PCM WAV")
+                if audio.samplerate != 16000 or audio.channels != 1 or not 0 < audio.frames <= 16000 * MAX_AUDIO_SECONDS:
+                    raise HTTPException(400, "Expected 16 kHz mono WAV, duration at most 300 seconds")
+                job = await scheduler.enqueue(
+                    user_id, audio.frames / 16000, lambda: audio.read(dtype="float32"), context, started_at
+                )
+        finally:
+            await file.close()
+        return await asyncio.shield(job.future)
     except (sf.LibsndfileError, ValueError) as error:
         raise HTTPException(400, "Invalid WAV audio") from error
+    except asyncio.CancelledError:
+        if job is not None:
+            scheduler.cancel(job)
+        raise
+
+
+async def _transcribe_upload(request, file, user_id, context, started_at):
+    async def wait_for_disconnect():
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
+
+    submitted = asyncio.create_task(_submit_audio(file, user_id, context, started_at))
+    disconnected = asyncio.create_task(wait_for_disconnect())
+    try:
+        finished, _ = await asyncio.wait((submitted, disconnected), return_when=asyncio.FIRST_COMPLETED)
+        if submitted in finished:
+            return submitted.result()
+        raise HTTPException(499, "Client disconnected")
+    finally:
+        submitted.cancel()
+        disconnected.cancel()
+        await asyncio.gather(submitted, disconnected, return_exceptions=True)
 
 
 @app.get("/health")
@@ -194,6 +226,7 @@ async def health():
     return {"status": "ready", "model": MODEL_ID, "backend": app.state.backend,
             "hotword_count": app.state.hotword_count,
             "scheduler": {"queued": app.state.scheduler.queued, "running": app.state.scheduler.running,
+                          "waiting_for_capacity": app.state.scheduler.waiting_for_capacity,
                           "batch_size": app.state.limits.batch_size},
             "ai": {"ready": service.ready, "model": service.model}}
 
@@ -237,27 +270,11 @@ async def audio_answers(
         raise HTTPException(400, "Unsupported model")
     if response_format != "json":
         raise HTTPException(400, "Only response_format=json is supported")
-    data = await file.read(MAX_UPLOAD_BYTES + 1)
-    await file.close()
-    samples = _read_samples(data)
     asr_context = app.state.context
     if prompt.strip():
         asr_context += "\n" + prompt.strip()
 
-    scheduler = app.state.scheduler
-    job = scheduler.enqueue(user_id, samples, asr_context, start)
-    try:
-        while True:
-            try:
-                response = await asyncio.wait_for(asyncio.shield(job.future), timeout=0.1)
-                break
-            except TimeoutError:
-                if await request.is_disconnected():
-                    scheduler.cancel(job)
-                    raise HTTPException(499, "Client disconnected")
-    except asyncio.CancelledError:
-        scheduler.cancel(job)
-        raise
+    response = await _transcribe_upload(request, file, user_id, asr_context, start)
     result = response.pop("result")
     transcript = {
         "type": "transcript",
@@ -286,27 +303,11 @@ async def transcribe(
         raise HTTPException(400, "Unsupported model")
     if response_format != "json":
         raise HTTPException(400, "Only response_format=json is supported")
-    data = await file.read(MAX_UPLOAD_BYTES + 1)
-    await file.close()
-    samples = _read_samples(data)
     context = app.state.context
     if prompt.strip():
         context += "\n" + prompt.strip()
 
-    scheduler = app.state.scheduler
-    job = scheduler.enqueue(user_id, samples, context, start)
-    try:
-        while True:
-            try:
-                response = await asyncio.wait_for(asyncio.shield(job.future), timeout=0.1)
-                break
-            except TimeoutError:
-                if await request.is_disconnected():
-                    scheduler.cancel(job)
-                    raise HTTPException(499, "Client disconnected")
-    except asyncio.CancelledError:
-        scheduler.cancel(job)
-        raise
+    response = await _transcribe_upload(request, file, user_id, context, start)
     result = response.pop("result")
     return {
         "text": result.text,

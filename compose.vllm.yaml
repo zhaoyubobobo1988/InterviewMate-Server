@@ -7,3 +7,6 @@ services:
       ASR_BACKEND: vllm
       ASR_BATCH_SIZE: ${ASR_VLLM_MAX_SEQS:-32}
       ASR_VLLM_GPU_MEMORY_UTILIZATION: ${ASR_VLLM_GPU_MEMORY_UTILIZATION:-0.28}
+      TRITON_CACHE_DIR: /cache/triton
+    tmpfs:
+      - /cache:size=128m,mode=1777,exec
