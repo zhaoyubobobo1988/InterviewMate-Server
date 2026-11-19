@@ -34,7 +34,7 @@ docker compose logs --tail 60 asr
 - `GET /health` 返回就绪状态、推理后端和公共热词数量。
 - `POST /v1/audio/transcriptions`：使用 `Authorization: Bearer <服务密钥>`。
 - multipart 字段：`file`、`model=Qwen/Qwen3-ASR-1.7B`、`response_format=json`。
-- 音频：16 kHz、单声道、PCM16 WAV，最多 30 秒、2 MiB。
+- 音频：16 kHz、单声道、PCM16 WAV，最多 180 秒、6 MiB。支持客户端“长音频处理”整段上传，两条语音接口共用这个上限。
 - 可选 `prompt`：本次音频的专业词汇上下文，最多 4000 字符。
 - 返回 `text`，另附识别语言、接口处理耗时和本次上下文 SHA-256。
 - 新增 `request_id`、`queue_ms`、`inference_ms`、`batch_size`，原有客户端仍读取 `text`。
@@ -42,7 +42,7 @@ docker compose logs --tail 60 asr
 
 ## 多用户调度与个人 Key
 
-服务使用一个 Uvicorn worker 和一份 Qwen 模型。请求进入按用户轮转的有限队列，按批将独立音频和对应 context 送进模型。Compose 与 `.env.example` 的凑批窗口为 20 ms，每批同时受 `ASR_BATCH_SIZE=32` 条和 `ASR_BATCH_AUDIO_SECONDS=180` 秒限制。单条音频最多 30 秒，因此单批可以容纳 6 条各 30 秒的音频，或符合总时长的 32 条短音频。当前 Transformers 调用结束后会分发整批结果，再执行下一批。
+服务使用一个 Uvicorn worker 和一份 Qwen 模型。请求进入按用户轮转的有限队列，按批将独立音频和对应 context 送进模型。Compose 与 `.env.example` 的凑批窗口为 20 ms，每批同时受 `ASR_BATCH_SIZE=32` 条和 `ASR_BATCH_AUDIO_SECONDS=180` 秒限制。单条音频最多 180 秒，因此单批可以容纳一条 180 秒长音频、6 条各 30 秒的音频，或符合总时长的 32 条短音频。单条时长超过所配置批次预算会在入队前明确拒绝。当前 Transformers 调用结束后会分发整批结果，再执行下一批；长音频也受现有公平队列和排队超时策略约束。
 
 2026-11-18 在 测试 GPU 上用相同镜像和正式调度器做隔离测试。32 条各 3.75 秒的合成音频实际合成一批，模型推理用时 1.40 秒。12 条各 30 秒的音频同步入队，每个候选预算测两轮，排队上限为 3 秒。
 
@@ -56,7 +56,7 @@ docker compose logs --tail 60 asr
 
 当前 Compose 部署参数为每人执行与排队合计最多 2 条，全局最多 50 条及 1500 秒音频。等待开始识别最多 3000 ms，超时返回 `503 / queue_deadline_exceeded`；个人超额返回 `429 / user_limit`，全局满载返回 `503 / server_busy`。这些值是部署配置，不构成端到端延迟或支持人数的承诺。已经开始的计算在客户端断开后仍计入容量，直到真实执行完成。
 
-服务启动时会用无声短音频预热批量推理路径，成功后才进入 ready。2026-11-18 为对比 50 条 30 秒音频，部署配置从 1000 ms 排队、90 秒在途、30 秒每批预算调整为 3000 / 1500 / 120。源码 `Limits` 的独立启动回退值仍为 500 ms、90 秒与 30 秒；当前部署值由环境变量明确传入，应以运行时 `/v1/asr/status` 为准。之前的部署过程见 [部署记录](docs/multiuser-asr-deployment.md)，调整前结果见 [50 × 30 秒测试](https://github.com/zhaoyubobobo1988/InterviewMate/blob/main/docs/asr-50x30s-load-test-20261118.md)。
+服务启动时会用无声短音频预热批量推理路径，成功后才进入 ready。2026-11-18 为对比 50 条 30 秒音频，部署配置从 1000 ms 排队、90 秒在途、30 秒每批预算调整为 3000 / 1500 / 120。支持长音频后，源码 `Limits` 的独立启动缺省值为 500 ms、180 秒在途与 180 秒每批预算；当前部署值由环境变量明确传入，应以运行时 `/v1/asr/status` 为准。之前的部署过程见 [部署记录](docs/multiuser-asr-deployment.md)，调整前结果见 [50 × 30 秒测试](https://github.com/zhaoyubobobo1988/InterviewMate/blob/main/docs/asr-50x30s-load-test-20261118.md)。
 
 原来的 `ASR_API_KEY` 保持可用，身份为 `legacy`。所有使用同一 Key 的电脑共享这个身份及限额；需要按人管理时，每人必须使用独立 Key。不能通过提交一个 user_id 字段冒充其他用户。
 

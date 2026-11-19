@@ -21,8 +21,8 @@ class Limits:
     queue_timeout_ms: int = 500
     max_pending: int = 12
     max_per_user: int = 2
-    max_audio_seconds: int = 90
-    batch_audio_seconds: int = 30
+    max_audio_seconds: int = 180
+    batch_audio_seconds: int = 180
 
     def __post_init__(self):
         for name in ("batch_size", "queue_timeout_ms", "max_pending", "max_per_user", "max_audio_seconds", "batch_audio_seconds"):
@@ -79,6 +79,9 @@ class Scheduler:
             self.counts["rejected_user"] += 1
             raise busy("user_limit", "该用户尚有未完成的语音请求", 429)
         seconds = len(samples) / 16000
+        if seconds > self.limits.batch_audio_seconds:
+            self.counts["rejected_audio"] += 1
+            raise busy("audio_budget_exceeded", "单条音频超过当前服务批次预算", 400)
         if self.queued + self.running >= self.limits.max_pending or self.audio_seconds + seconds > self.limits.max_audio_seconds:
             self.counts["rejected_capacity"] += 1
             raise busy("server_busy", "语音服务繁忙，请稍后再试")

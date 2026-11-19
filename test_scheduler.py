@@ -64,6 +64,25 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(scheduler.snapshot()["running"], 0)
         self.assertEqual(scheduler.snapshot()["queued"], 0)
 
+    async def test_single_job_at_batch_budget_runs_alone(self):
+        scheduler = self.scheduler(batch_size=4, batch_audio_seconds=180, max_audio_seconds=180)
+        job = self.enqueue(scheduler, "long", "ctx", seconds=180)
+        result = await asyncio.wait_for(job.future, timeout=5)
+        self.assertEqual(result["batch_size"], 1)
+        self.assertEqual(result["result"].text, "ctx")
+
+    async def test_job_over_batch_budget_is_rejected_before_queueing(self):
+        scheduler = self.scheduler(batch_size=4, batch_audio_seconds=30, max_audio_seconds=1500)
+        with self.assertRaises(HTTPException) as error:
+            self.enqueue(scheduler, "long", "ctx", seconds=180)
+        self.assertEqual(error.exception.status_code, 400)
+        self.assertEqual(error.exception.detail["code"], "audio_budget_exceeded")
+        snapshot = scheduler.snapshot()
+        self.assertEqual((snapshot["queued"], snapshot["running"]), (0, 0))
+
+    def test_continuous_scheduler_reuses_admission_rules(self):
+        self.assertIs(ContinuousScheduler.enqueue, Scheduler.enqueue)
+
     async def test_round_robin_does_not_let_one_user_jump_ahead(self):
         scheduler, running, gate, calls = await self.block_executor(max_per_user=3)
         waiting = [self.enqueue(scheduler, user, label) for user, label in [("a", "a1"), ("a", "a2"), ("b", "b1"), ("c", "c1")]]
@@ -125,7 +144,7 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
             sizes.append(len(batch))
             return [SimpleNamespace(text=job.context, language="Chinese") for job in batch]
 
-        scheduler = self.scheduler(infer, batch_size=4)
+        scheduler = self.scheduler(infer, batch_size=4, batch_audio_seconds=30)
         jobs = [self.enqueue(scheduler, user, user, seconds=20) for user in ["a", "b", "c"]]
         await asyncio.gather(*(job.future for job in jobs))
         self.assertEqual(sizes, [1, 1, 1])
