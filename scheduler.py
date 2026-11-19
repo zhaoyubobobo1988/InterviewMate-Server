@@ -18,18 +18,17 @@ logger = logging.getLogger("qwen_asr_service")
 class Limits:
     batch_size: int = 4
     batch_wait_ms: int = 10
-    queue_timeout_ms: int = 500
     max_pending: int = 12
     max_per_user: int = 2
     max_audio_seconds: int = 300
     batch_audio_seconds: int = 300
 
     def __post_init__(self):
-        for name in ("batch_size", "queue_timeout_ms", "max_pending", "max_per_user", "max_audio_seconds", "batch_audio_seconds"):
+        for name in ("batch_size", "max_pending", "max_per_user", "max_audio_seconds", "batch_audio_seconds"):
             if getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be positive")
-        if not 0 <= self.batch_wait_ms < self.queue_timeout_ms:
-            raise ValueError("batch_wait_ms must be nonnegative and below queue_timeout_ms")
+        if self.batch_wait_ms < 0:
+            raise ValueError("batch_wait_ms must be nonnegative")
         if self.batch_audio_seconds < 30 or self.max_audio_seconds < 30:
             raise ValueError("audio budgets must accommodate one 30-second WAV")
 
@@ -51,10 +50,9 @@ class Job:
     seconds: float
     started_at: float
     future: asyncio.Future
+    queued_at: float
     request_id: str = field(default_factory=lambda: uuid.uuid4().hex)
-    queued_at: float = field(default_factory=time.perf_counter)
     state: str = "queued"
-    timer: object = None
     queue_ms: float = 0
 
 
@@ -70,29 +68,35 @@ class Scheduler:
         self.counts = Counter()
         self.closing = False
         self.wake = asyncio.Event()
+        self.capacity = asyncio.Event()
+        self.waiting_for_capacity = 0
         self.worker = asyncio.create_task(self._run())
 
-    def enqueue(self, user_id, samples, context, started_at):
-        if self.closing:
-            raise busy("service_stopping", "语音服务正在停止")
-        if self.users[user_id] >= self.limits.max_per_user:
-            self.counts["rejected_user"] += 1
-            raise busy("user_limit", "该用户尚有未完成的语音请求", 429)
-        seconds = len(samples) / 16000
-        if seconds > self.limits.batch_audio_seconds:
-            self.counts["rejected_audio"] += 1
-            raise busy("audio_budget_exceeded", "单条音频超过当前服务批次预算", 400)
-        if self.queued + self.running >= self.limits.max_pending or self.audio_seconds + seconds > self.limits.max_audio_seconds:
-            self.counts["rejected_capacity"] += 1
-            raise busy("server_busy", "语音服务繁忙，请稍后再试")
+    async def enqueue(self, user_id, seconds, read_samples, context, started_at):
+        queued_at = time.perf_counter()
+        self.waiting_for_capacity += 1
+        try:
+            while not self.closing and (
+                self.users[user_id] >= self.limits.max_per_user
+                or self.queued + self.running >= self.limits.max_pending
+                or (self.queued + self.running > 0 and self.audio_seconds + seconds > self.limits.max_audio_seconds)
+            ):
+                self.capacity.clear()
+                await self.capacity.wait()
+            if self.closing:
+                raise busy("service_stopping", "语音服务正在停止")
+        finally:
+            self.waiting_for_capacity -= 1
+
+        # Load the uploaded WAV only after capacity is available. There is no
+        # await between checking capacity and accounting for the new job.
         loop = asyncio.get_running_loop()
-        job = Job(user_id, samples, context, seconds, started_at, loop.create_future())
+        job = Job(user_id, read_samples(), context, seconds, started_at, loop.create_future(), queued_at)
         self.queues.setdefault(user_id, deque()).append(job)
         self.users[user_id] += 1
         self.queued += 1
         self.audio_seconds += seconds
         self.counts["accepted"] += 1
-        job.timer = loop.call_later(self.limits.queue_timeout_ms / 1000, self._expire, job)
         self.wake.set()
         return job
 
@@ -102,6 +106,7 @@ class Scheduler:
             del self.users[job.user_id]
         self.audio_seconds = max(0.0, self.audio_seconds - job.seconds)
         job.state = "done"
+        self.capacity.set()
 
     def _remove_queued(self, job):
         jobs = self.queues[job.user_id]
@@ -109,17 +114,8 @@ class Scheduler:
         if not jobs:
             del self.queues[job.user_id]
         self.queued -= 1
-        job.timer.cancel()
         self._release(job)
         self.wake.set()
-
-    def _expire(self, job):
-        if job.state != "queued":
-            return
-        self._remove_queued(job)
-        self.counts["expired"] += 1
-        if not job.future.done():
-            job.future.set_exception(busy("queue_deadline_exceeded", "语音请求等待超时，未开始识别"))
 
     def cancel(self, job):
         if job.state == "done" or job.future.cancelled():
@@ -130,21 +126,19 @@ class Scheduler:
         # Running GPU work keeps its capacity until the actual call returns.
         job.future.cancel()
 
-    def _take(self, slots, audio_budget):
+    def _take(self, slots, audio_budget=None):
         batch, seconds = [], 0.0
         while self.queues and len(batch) < slots:
             user_id = next(iter(self.queues))
             job = self.queues[user_id][0]
-            if (time.perf_counter() - job.queued_at) * 1000 >= self.limits.queue_timeout_ms:
-                self._expire(job)
-                continue
-            if seconds + job.seconds > audio_budget:
+            # The fixed-batch budget limits grouping. A valid long recording
+            # can use a batch on its own.
+            if batch and audio_budget is not None and seconds + job.seconds > audio_budget:
                 break
             jobs = self.queues.pop(user_id)
             jobs.popleft()
             if jobs:
                 self.queues[user_id] = jobs
-            job.timer.cancel()
             job.state = "running"
             job.queue_ms = (time.perf_counter() - job.queued_at) * 1000
             self.queued -= 1
@@ -211,6 +205,7 @@ class Scheduler:
     def snapshot(self, user_id=None, admin=False):
         result = {
             "queued": self.queued, "running": self.running,
+            "waiting_for_capacity": self.waiting_for_capacity,
             "outstanding_audio_seconds": round(self.audio_seconds, 2),
             "limits": self.limits.__dict__, "counts": dict(self.counts),
         }
@@ -222,6 +217,7 @@ class Scheduler:
 
     async def close(self):
         self.closing = True
+        self.capacity.set()
         for jobs in list(self.queues.values()):
             for job in list(jobs):
                 self._remove_queued(job)
@@ -245,8 +241,7 @@ class ContinuousScheduler(Scheduler):
             if self.closing:
                 break
             slots = self.limits.batch_size - self.running
-            audio_budget = self.limits.batch_audio_seconds - sum(job.seconds for job in self.active)
-            for job in self._take(slots, audio_budget):
+            for job in self._take(slots):
                 self.active[job] = asyncio.create_task(self._transcribe(job))
         await asyncio.gather(*self.active.values())
 
