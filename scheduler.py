@@ -21,8 +21,8 @@ class Limits:
     queue_timeout_ms: int = 500
     max_pending: int = 12
     max_per_user: int = 2
-    max_audio_seconds: int = 180
-    batch_audio_seconds: int = 180
+    max_audio_seconds: int = 300
+    batch_audio_seconds: int = 300
 
     def __post_init__(self):
         for name in ("batch_size", "queue_timeout_ms", "max_pending", "max_per_user", "max_audio_seconds", "batch_audio_seconds"):

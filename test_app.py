@@ -99,18 +99,19 @@ class TranscriptionContractTests(unittest.TestCase):
         self.assertEqual(self.request(audio=b"not a wave").status_code, 400)
         self.assertEqual(self.request(audio=self.wav(rate=48000)).status_code, 400)
         self.assertEqual(self.request(audio=self.wav(channels=2)).status_code, 400)
-        self.assertEqual(self.request(audio=self.wav(seconds=180.1)).status_code, 400)
+        self.assertEqual(self.request(audio=self.wav(seconds=300.1)).status_code, 400)
 
     def test_long_audio_duration_limits(self):
-        for seconds in (31, 120, 180):
+        for seconds in (31, 180, 300):
             response = self.request(audio=self.wav(seconds=seconds))
             self.assertEqual(response.status_code, 200, f"{seconds}s rejected: {response.text}")
             self.assertTrue(response.json()["text"])
-        rejected = self.request(audio=self.wav(seconds=180.1))
+        rejected = self.request(audio=self.wav(seconds=300.1))
         self.assertEqual(rejected.status_code, 400)
-        self.assertIn("180 seconds", rejected.json()["detail"])
+        self.assertIn("300 seconds", rejected.json()["detail"])
 
     def test_upload_limit_is_enforced(self):
+        self.assertEqual(service.MAX_UPLOAD_BYTES, 15 * 1024 * 1024)
         self.assertEqual(self.request(audio=b"x" * (service.MAX_UPLOAD_BYTES + 1)).status_code, 400)
 
     def test_model_failure_remains_visible(self):

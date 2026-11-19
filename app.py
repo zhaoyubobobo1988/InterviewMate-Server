@@ -26,8 +26,8 @@ from scheduler import ContinuousScheduler, Limits, Scheduler, busy
 from users import UserRegistry
 
 MODEL_ID = "Qwen/Qwen3-ASR-1.7B"
-MAX_UPLOAD_BYTES = 6 * 1024 * 1024
-MAX_AUDIO_SECONDS = 180
+MAX_UPLOAD_BYTES = 15 * 1024 * 1024
+MAX_AUDIO_SECONDS = 300
 logger = logging.getLogger("qwen_asr_service")
 
 SSE_HEADERS = {
@@ -176,13 +176,13 @@ async def audio_answer_events(service, request, user_id, context, transcript, te
 
 def _read_samples(data: bytes):
     if not data or len(data) > MAX_UPLOAD_BYTES:
-        raise HTTPException(400, "WAV must be nonempty and at most 6 MiB")
+        raise HTTPException(400, "WAV must be nonempty and at most 15 MiB")
     try:
         with sf.SoundFile(io.BytesIO(data)) as audio:
             if audio.format not in ("WAV", "WAVEX") or audio.subtype != "PCM_16":
                 raise HTTPException(400, "Expected 16-bit PCM WAV")
             if audio.samplerate != 16000 or audio.channels != 1 or not 0 < audio.frames <= 16000 * MAX_AUDIO_SECONDS:
-                raise HTTPException(400, "Expected 16 kHz mono WAV, duration at most 180 seconds")
+                raise HTTPException(400, "Expected 16 kHz mono WAV, duration at most 300 seconds")
             return audio.read(dtype="float32")
     except (sf.LibsndfileError, ValueError) as error:
         raise HTTPException(400, "Invalid WAV audio") from error

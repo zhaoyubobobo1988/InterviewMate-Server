@@ -65,8 +65,8 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(scheduler.snapshot()["queued"], 0)
 
     async def test_single_job_at_batch_budget_runs_alone(self):
-        scheduler = self.scheduler(batch_size=4, batch_audio_seconds=180, max_audio_seconds=180)
-        job = self.enqueue(scheduler, "long", "ctx", seconds=180)
+        scheduler = self.scheduler(batch_size=4)
+        job = self.enqueue(scheduler, "long", "ctx", seconds=300)
         result = await asyncio.wait_for(job.future, timeout=5)
         self.assertEqual(result["batch_size"], 1)
         self.assertEqual(result["result"].text, "ctx")
@@ -74,7 +74,7 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
     async def test_job_over_batch_budget_is_rejected_before_queueing(self):
         scheduler = self.scheduler(batch_size=4, batch_audio_seconds=30, max_audio_seconds=1500)
         with self.assertRaises(HTTPException) as error:
-            self.enqueue(scheduler, "long", "ctx", seconds=180)
+            self.enqueue(scheduler, "long", "ctx", seconds=300)
         self.assertEqual(error.exception.status_code, 400)
         self.assertEqual(error.exception.detail["code"], "audio_budget_exceeded")
         snapshot = scheduler.snapshot()

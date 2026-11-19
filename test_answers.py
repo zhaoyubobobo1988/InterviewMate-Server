@@ -463,20 +463,20 @@ class AudioAnswerTests(_Harness):
         body = json.loads(self.requests[0].content)
         self.assertIn("你了解 MySQL 吗？", body["messages"][-1]["content"])
 
-    def test_long_audio_accepted_up_to_180_seconds(self):
+    def test_long_audio_accepted_up_to_300_seconds(self):
         context_id = self.new_context("alice")
-        for seconds in (31, 120, 180):
+        for seconds in (31, 180, 300):
             with self.post_audio(context_id, seconds=seconds) as response:
                 self.assertEqual(response.status_code, 200)
                 events = self.events(response)
             self.assertEqual(events[0]["type"], "transcript")
             self.assertIn("done", [event["type"] for event in events])
 
-    def test_long_audio_over_180_seconds_rejected(self):
+    def test_long_audio_over_300_seconds_rejected(self):
         context_id = self.new_context("alice")
-        with self.post_audio(context_id, seconds=180.1) as response:
+        with self.post_audio(context_id, seconds=300.1) as response:
             self.assertEqual(response.status_code, 400)
-            self.assertIn("180 seconds", response.read().decode())
+            self.assertIn("300 seconds", response.read().decode())
 
     def test_empty_transcript_skips_ai(self):
         self.engine.transcribe = lambda **kwargs: [SimpleNamespace(text="   ", language=None)]
