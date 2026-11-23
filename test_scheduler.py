@@ -260,6 +260,33 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
                 results = await asyncio.wait_for(asyncio.gather(*(job.future for job in jobs)), 1)
                 self.assertEqual([row["result"].text for row in results], [str(index) for index in range(32)])
 
+    async def test_continuous_retries_list_echo_with_leading_filler(self):
+        personal = "MySQL, Redis, PostgreSQL, Node.js"
+        context = ("The following words may appear in the audio: Docker, Java, Git\n"
+                   "The following words may appear in the audio: " + personal)
+        echo = "嗯，" + personal
+        question = "嗯，我想问 MySQL、Redis、PostgreSQL 和 Node.js 在这里分别起什么作用？"
+
+        for first, retry, expected, expected_contexts in (
+            (echo, "MySQL 为什么要用索引？", "MySQL 为什么要用索引？", [context, ""]),
+            (echo, "呃，" + personal, "", [context, ""]),
+            (question, "", question, [context]),
+        ):
+            with self.subTest(first=first, retry=retry):
+                contexts = []
+
+                async def infer(_samples, hints, _request_id):
+                    contexts.append(hints)
+                    return SimpleNamespace(text=first if hints else retry, language="Chinese")
+
+                scheduler = ContinuousScheduler(infer, Limits(batch_size=1))
+                self.schedulers.append(scheduler)
+                job = await self.enqueue(scheduler, "alice", context, seconds=2.7)
+                result = await asyncio.wait_for(job.future, 1)
+                self.assertEqual(result["result"].text, expected)
+                self.assertEqual(contexts, expected_contexts)
+                self.assertEqual(scheduler.snapshot()["outstanding_audio_seconds"], 0)
+
     async def test_continuous_failure_releases_slot_for_next_request(self):
         started = asyncio.Event()
         release = asyncio.Event()

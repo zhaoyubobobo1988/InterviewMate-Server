@@ -18,6 +18,7 @@ logger = logging.getLogger("qwen_asr_service")
 
 
 _HOTWORD_PREFIX = "the following words may appear in the audio:"
+_HOTWORD_FILLER_PREFIX = re.compile(r"^\s*(?:[嗯呃额唔啊哦]+[\s,，、;；。.!?！？…]+)+")
 _LIST_SEPARATOR = re.compile(r"[,，、;；]")
 _LIST_SPACING = re.compile(r"[\s,，、;；]+")
 
@@ -37,10 +38,12 @@ def _echoes_hotwords(text, context):
     ]
     if len(lists) > 1:
         lists.append(",".join(lists))
-    key = _hotword_list_key(text)
+    keys = {_hotword_list_key(text)}
+    if filler := _HOTWORD_FILLER_PREFIX.match(text):
+        keys.add(_hotword_list_key(text[filler.end():]))
     return any(
         len([word for word in _LIST_SEPARATOR.split(words) if word.strip()]) >= 3
-        and key == _hotword_list_key(words)
+        and _hotword_list_key(words) in keys
         for words in lists
     )
 
