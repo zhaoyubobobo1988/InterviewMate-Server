@@ -1,5 +1,6 @@
 """Authentication and correlation IDs shared by the two API processes."""
 
+import asyncio
 import hashlib
 import hmac
 import logging
@@ -14,6 +15,30 @@ from users import UserRegistry
 
 TraceId = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")]
 logger = logging.getLogger(__name__)
+MODEL_ID = "Qwen/Qwen3-ASR-1.7B"
+MAX_UPLOAD_BYTES = 15 * 1024 * 1024
+
+
+class ClientGone(Exception):
+    """The caller disconnected before the transcription finished."""
+
+
+async def while_connected(operation, receive, disconnect_type):
+    async def wait_for_disconnect():
+        while (await receive())["type"] != disconnect_type:
+            pass
+
+    submitted = asyncio.create_task(operation)
+    disconnected = asyncio.create_task(wait_for_disconnect())
+    try:
+        finished, _ = await asyncio.wait((submitted, disconnected), return_when=asyncio.FIRST_COMPLETED)
+        if submitted in finished:
+            return submitted.result()
+        raise ClientGone()
+    finally:
+        submitted.cancel()
+        disconnected.cancel()
+        await asyncio.gather(submitted, disconnected, return_exceptions=True)
 
 
 def configure_auth(application):

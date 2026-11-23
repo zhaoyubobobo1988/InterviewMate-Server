@@ -315,6 +315,39 @@ class ContextTests(_Harness):
 
 
 class StreamTests(_Harness):
+    def test_legacy_audio_post_delivers_transcript_then_answer(self):
+        context_id = self.new_context()
+        result = {"text": "MySQL 为什么用 B+ 树？", "elapsed_ms": 25, "request_id": "asr-1",
+                  "queue_ms": 2, "inference_ms": 21}
+        with patch.object(service.app.state.asr_client, "post",
+                          return_value=httpx.Response(200, json=result)) as asr:
+            response = self.client.post(
+                "/v1/audio/answers", headers=self.headers(),
+                data={"contextId": context_id, "prompt": "MySQL"},
+                files={"file": ("speech.wav", b"wav-fixture", "audio/wav")},
+            )
+            forbidden = self.client.post(
+                "/v1/audio/answers", headers=self.headers("bob"),
+                data={"contextId": context_id},
+                files={"file": ("speech.wav", b"wav-fixture", "audio/wav")},
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(forbidden.status_code, 409)
+        asr.assert_awaited_once()
+        args, kwargs = asr.await_args
+        self.assertEqual(args, ("/v1/audio/transcriptions",))
+        self.assertEqual(kwargs["headers"], self.headers())
+        self.assertEqual(kwargs["data"]["prompt"], "MySQL")
+        self.assertEqual(kwargs["files"]["file"][1], b"wav-fixture")
+        events = self.events(response)
+        self.assertEqual([event["type"] for event in events[:4]],
+                         ["transcript", "queued", "start", "knowledge"])
+        self.assertEqual(events[-1]["type"], "done")
+        self.assertEqual(events[0]["text"], result["text"])
+        self.assertEqual(events[0]["requestId"], result["request_id"])
+        self.assertTrue(all(event["question_id"] == kwargs["data"]["question_id"] for event in events))
+        self.assertEqual(service.app.state.capacity.active, 0)
+
     def test_sse_order_and_payloads(self):
         context_id = self.new_context("alice")
         with self.client.stream("POST", "/v1/answers",

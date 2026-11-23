@@ -15,20 +15,14 @@ from pydantic import BaseModel, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.websockets import WebSocketState
 
-from api_common import TraceId, authenticate, configure_auth
+from api_common import ClientGone, MAX_UPLOAD_BYTES, MODEL_ID, TraceId, authenticate, configure_auth, while_connected
 from scheduler import ContinuousScheduler, Limits, Scheduler
 
-MODEL_ID = "Qwen/Qwen3-ASR-1.7B"
-MAX_UPLOAD_BYTES = 15 * 1024 * 1024
 MAX_AUDIO_SECONDS = 300
 logger = logging.getLogger("qwen_asr_service")
 
 SAMPLE_RATE = 16_000
 FRAME_BYTES = SAMPLE_RATE // 10 * 2
-
-
-class ClientGone(Exception):
-    """The caller disconnected before the transcription finished."""
 
 
 def load_model():
@@ -126,27 +120,9 @@ async def _submit_audio(file, user_id, context, started_at):
         raise
 
 
-async def _while_connected(operation, receive, disconnect_type):
-    async def wait_for_disconnect():
-        while (await receive())["type"] != disconnect_type:
-            pass
-
-    submitted = asyncio.create_task(operation)
-    disconnected = asyncio.create_task(wait_for_disconnect())
-    try:
-        finished, _ = await asyncio.wait((submitted, disconnected), return_when=asyncio.FIRST_COMPLETED)
-        if submitted in finished:
-            return submitted.result()
-        raise ClientGone()
-    finally:
-        submitted.cancel()
-        disconnected.cancel()
-        await asyncio.gather(submitted, disconnected, return_exceptions=True)
-
-
 async def _transcribe_upload(request, file, user_id, context, started_at):
     try:
-        return await _while_connected(
+        return await while_connected(
             _submit_audio(file, user_id, context, started_at), request.receive, "http.disconnect"
         )
     except ClientGone as error:
@@ -228,7 +204,7 @@ async def live_audio(socket: WebSocket):
     await socket.accept()
     try:
         pcm, commit = await _receive_live(socket, user_id)
-        await _while_connected(
+        await while_connected(
             _finish_live(socket, user_id, pcm, commit), socket.receive, "websocket.disconnect"
         )
     except (ClientGone, WebSocketDisconnect):

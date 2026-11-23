@@ -5,18 +5,19 @@ import json
 import logging
 import os
 from collections import deque
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
 from typing import Annotated, AsyncIterator
 from uuid import uuid4
 
 import anyio
-from fastapi import Depends, FastAPI, HTTPException
+import httpx
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
 from answers import AnswerContext, AnswerContextRequest, AnswerRequest, AnswerService, ContextStore, UpstreamError, build_messages, search
-from api_common import authenticate, configure_auth
+from api_common import ClientGone, MAX_UPLOAD_BYTES, MODEL_ID, authenticate, configure_auth, while_connected
 
 logger = logging.getLogger("uvicorn.error")
 BATCH_SECONDS = 0.03
@@ -89,7 +90,7 @@ async def coalesce(deltas: AsyncIterator[str]) -> AsyncIterator[str]:
 
 
 class AnswerCapacity:
-    """One FIFO waiting queue and execution limit for the single Answer process."""
+    """Execution and FIFO waiting limits owned by one Answer worker."""
 
     def __init__(self, max_active: int, max_waiting: int, wait_seconds: float):
         if max_active < 1 or max_waiting < 0 or not wait_seconds > 0:
@@ -152,7 +153,7 @@ async def answer_events(service, context, question, ticket, deadline):
 
 
 class AnswerResponse(StreamingResponse):
-    def __init__(self, events, ids, capacity, ticket):
+    def __init__(self, events, ids, capacity=None, ticket=None):
         self.capacity = capacity
         self.ticket = ticket
         self.events = events
@@ -173,26 +174,31 @@ class AnswerResponse(StreamingResponse):
                     await self.body_iterator.aclose()
                     await self.events.aclose()
             finally:
-                self.capacity.release(self.ticket)
+                if self.ticket is not None:
+                    self.capacity.release(self.ticket)
 
 
 @asynccontextmanager
 async def lifespan(application):
     configure_auth(application)
     application.state.capacity = AnswerCapacity(
-        max_active=int(os.environ.get("ANSWER_MAX_ACTIVE", "200")),
-        max_waiting=int(os.environ.get("ANSWER_MAX_WAITING", "300")),
+        max_active=int(os.environ.get("ANSWER_MAX_ACTIVE", "50")),
+        max_waiting=int(os.environ.get("ANSWER_MAX_WAITING", "75")),
         wait_seconds=float(os.environ.get("ANSWER_QUEUE_TIMEOUT_SECONDS", "30")),
     )
     application.state.contexts = ContextStore(Path(
         os.environ.get("ANSWER_CONTEXT_DB", "data/answer-context.sqlite3")
     ))
     application.state.answers = AnswerService.from_env()
-    await application.state.answers.start()
-    try:
-        yield
-    finally:
-        await application.state.answers.close()
+    async with httpx.AsyncClient(base_url="http://127.0.0.1:8001",
+                                timeout=httpx.Timeout(300.0, connect=3.0),
+                                trust_env=False) as asr_client:
+        application.state.asr_client = asr_client
+        await application.state.answers.start()
+        try:
+            yield
+        finally:
+            await application.state.answers.close()
 
 
 app = FastAPI(title="InterviewMate Answer API", lifespan=lifespan)
@@ -203,6 +209,15 @@ def require_answer_service() -> AnswerService:
     if not service.ready:
         raise HTTPException(503, {"code": "ai_unavailable", "message": "AI 服务未配置"})
     return service
+
+
+async def require_context(user_id, context_id):
+    context = await run_in_threadpool(app.state.contexts.get, user_id, context_id)
+    if context is None:
+        raise HTTPException(
+            409, {"code": "answer_context_missing", "message": "找不到此用户的回答上下文，请重新上传"},
+        )
+    return context
 
 
 @app.get("/v1/answers/health")
@@ -235,11 +250,7 @@ async def answers(payload: AnswerRequest, user_id: Annotated[str, Depends(authen
     ticket = capacity.reserve()
     deadline = asyncio.get_running_loop().time() + capacity.wait_seconds
     try:
-        context = await run_in_threadpool(app.state.contexts.get, user_id, payload.contextId)
-        if context is None:
-            raise HTTPException(
-                409, {"code": "answer_context_missing", "message": "找不到此用户的回答上下文，请重新上传"},
-            )
+        context = await require_context(user_id, payload.contextId)
         ids = {"question_id": payload.question_id or uuid4().hex, "answer_request_id": uuid4().hex}
         if payload.request_id is not None:
             ids["request_id"] = payload.request_id
@@ -248,3 +259,70 @@ async def answers(payload: AnswerRequest, user_id: Annotated[str, Depends(authen
     except BaseException:
         capacity.release(ticket)
         raise
+
+
+async def legacy_audio_events(service, context, transcript, capacity):
+    yield transcript
+    question = transcript["text"].strip()
+    if not question:
+        yield {"type": "done", "skipped": True}
+        return
+    try:
+        ticket = capacity.reserve()
+    except HTTPException as error:
+        yield {"type": "error", **error.detail}
+        return
+    deadline = asyncio.get_running_loop().time() + capacity.wait_seconds
+    try:
+        async with aclosing(answer_events(service, context, question, ticket, deadline)) as stream:
+            async for event in stream:
+                yield event
+    finally:
+        capacity.release(ticket)
+
+
+@app.post("/v1/audio/answers")
+async def audio_answers(
+    request: Request,
+    user_id: Annotated[str, Depends(authenticate)],
+    file: Annotated[UploadFile, File()],
+    context_id: Annotated[str, Form(alias="contextId", max_length=128)],
+    model: Annotated[str, Form(max_length=256)] = MODEL_ID,
+    response_format: Annotated[str, Form(max_length=20)] = "json",
+    prompt: Annotated[str, Form(max_length=4000)] = "",
+):
+    """Preserve installed clients' single POST with transcript and answer SSE."""
+    service = require_answer_service()
+    context = await require_context(user_id, context_id)
+    if not file.size or file.size > MAX_UPLOAD_BYTES:
+        raise HTTPException(400, "WAV must be nonempty and at most 15 MiB")
+    audio = await file.read()
+    await file.close()
+    question_id = uuid4().hex
+    try:
+        response = await while_connected(
+            app.state.asr_client.post(
+                "/v1/audio/transcriptions",
+                headers={"Authorization": request.headers["authorization"]},
+                files={"file": ("speech.wav", audio, "audio/wav")},
+                data={"model": model, "response_format": response_format, "prompt": prompt,
+                      "question_id": question_id},
+            ),
+            request.receive, "http.disconnect",
+        )
+    except ClientGone as error:
+        raise HTTPException(499, "客户端已断开") from error
+    except httpx.RequestError as error:
+        raise HTTPException(502, "语音转写服务连接失败") from error
+    if not response.is_success:
+        detail = "语音转写服务处理失败"
+        if response.headers.get("content-type", "").startswith("application/json"):
+            detail = response.json().get("detail", detail)
+        raise HTTPException(response.status_code, detail)
+
+    result = response.json()
+    transcript = {"type": "transcript", "text": result["text"],
+                  "elapsedMs": result["elapsed_ms"], "requestId": result["request_id"],
+                  "queueMs": result["queue_ms"], "inferenceMs": result["inference_ms"]}
+    ids = {"question_id": question_id, "answer_request_id": uuid4().hex, "request_id": result["request_id"]}
+    return AnswerResponse(legacy_audio_events(service, context, transcript, app.state.capacity), ids)

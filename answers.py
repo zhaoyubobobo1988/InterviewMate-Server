@@ -368,8 +368,8 @@ class AnswerService:
                 headers=headers,
                 timeout=httpx.Timeout(60.0, connect=10.0),
                 limits=httpx.Limits(
-                    max_connections=200,
-                    max_keepalive_connections=20,
+                    max_connections=int(os.environ.get("ANSWER_HTTP_MAX_CONNECTIONS", "50")),
+                    max_keepalive_connections=int(os.environ.get("ANSWER_HTTP_MAX_KEEPALIVE", "5")),
                 ),
             )
 

@@ -81,13 +81,13 @@ registry.json 只保存摘要与启用状态；通过临时文件原子替换，
 
 普通录音和实时音频由 ASR 返回最终转写，客户端随后向 Answer 服务发起 SSE 请求。部署时在私有 .env 填写 AI_API_KEY、AI_API_BASE_URL、AI_MODEL。留空供应商密钥时仍可调用 ASR。两条通道均使用用户自己的服务密钥。
 
-容器通过 `python serve.py` 启动 Nginx、ASR API 和 Answer API。两个 API 进程各自监听容器回环地址。Answer 进程持有 DeepSeek 凭据，经 Nginx 向客户端发送 SSE。三个进程共用容器的 CPU 配额。
+容器通过 `python serve.py` 启动 Nginx、一个 ASR 进程和四个 Answer 进程。Nginx 将回答请求分给当前连接最少的 Answer 进程。API 进程监听容器回环地址，Answer 进程持有 DeepSeek 凭据并经 Nginx 返回 SSE。
 
 Nginx 统一接入。ASR 进程提供 POST /v1/audio/transcriptions 和 WS /v1/audio/live，其内部只初始化一次 vLLM。实时上传每帧 100 ms，提交后返回一次最终转写。录音请求接受 question_id，响应同时携带 question_id 和 ASR request_id。
 
-Answer 进程提供 POST /v1/answer-context 和 POST /v1/answers/stream，保留 /v1/answers 作为文字提问入口。每条 SSE 带 question_id、answer_request_id 和提交的 ASR request_id。回答保持 queued → start → knowledge → delta → done 或 error 的顺序。旧版合并录音问答接口需要随客户端同步升级。
+Answer 进程接受 POST /v1/answer-context、POST /v1/answers 和 POST /v1/answers/stream。每条 SSE 带 question_id、answer_request_id 和提交的 ASR request_id。回答保持 queued → start → knowledge → delta → done 或 error 的顺序。旧客户端可继续调用 POST /v1/audio/answers，该入口将 WAV 交给独立 ASR 进程，再在同一 SSE 流发出转写和回答。
 
-默认允许 200 道回答执行和 300 道等待。队满时返回 HTTP 503 和 answer_overloaded，已入队请求达到 30 秒截止时间时通过 SSE 返回 answer_queue_timeout。Answer 上游 HTTPX 连接上限为 200。执行名额与排队上限由单个 Answer 进程统一管理。容器内仍使用总计 8 CPU 的共享预算。
+每个 Answer 进程默认允许 50 道题执行、75 道题等待及 50 条 DeepSeek HTTPX 连接。四进程合计最多 200 道题执行、300 道题等待及 200 条上游连接。新回答入口队满时返回 HTTP 503 和 answer_overloaded，已入队请求等待满 30 秒时通过 SSE 返回 answer_queue_timeout。容器内共用 8 CPU 配额。
 
 上下文按用户与 contextId 持久化至 /data/answer-context.sqlite3。Compose 的 answer-contexts 卷应在备份和重启时保留，每次更新会生成独立版本。目前旧版本需要随数据卷按部署方的保留策略管理。
 

@@ -1,4 +1,4 @@
-"""Run one ASR API, one Answer API and the public Nginx router."""
+"""Run one ASR API, four Answer workers and the public Nginx router."""
 
 import os
 import signal
@@ -7,6 +7,8 @@ import sys
 import time
 from pathlib import Path
 from threading import Event
+
+from answers import ContextStore
 
 
 def stop(children: list[subprocess.Popen]) -> None:
@@ -35,8 +37,10 @@ def main() -> int:
 
     children = []
     try:
+        ContextStore(Path(os.environ.get("ANSWER_CONTEXT_DB", "data/answer-context.sqlite3")))
         children.append(subprocess.Popen([*uvicorn, "app:app", "--port", "8001", "--ws-max-size", "32768", *listen], env=asr_env))
-        children.append(subprocess.Popen([*uvicorn, "answer_worker:app", "--port", "9100", *listen]))
+        for port in range(9100, 9104):
+            children.append(subprocess.Popen([*uvicorn, "answer_worker:app", "--port", str(port), *listen]))
         children.append(subprocess.Popen(["nginx", "-c", nginx_conf], env=asr_env))
         while not shutdown.wait(0.2):
             for child in children:
