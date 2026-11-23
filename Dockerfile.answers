@@ -2,11 +2,16 @@
 # Build with:  docker build -f Dockerfile.answers -t interview-qwen3-asr:0.2.0-answers-cu128 .
 FROM interview-qwen3-asr:0.1.0-cu128
 
+USER root
+COPY requirements-live.txt /app/
+RUN pip install --index-url https://pypi.tuna.tsinghua.edu.cn/simple -r /app/requirements-live.txt
+
 # Only application code changes; CUDA, torch and the model are inherited untouched.
 # --chown is required: the runtime user is 1004 and COPY would otherwise leave
 # root-owned 0600 files that the service cannot read.
-COPY --chown=1004:1004 answers.py app.py scheduler.py users.py vllm_backend.py test_app.py test_scheduler.py test_users.py test_answers.py /app/
-RUN chmod 0644 /app/*.py
+COPY --chown=1004:1004 answers.py answer_worker.py serve.py app.py api_common.py nginx.conf scheduler.py users.py vllm_backend.py test_app.py test_scheduler.py test_users.py test_answers.py test_answer_worker.py /app/
+RUN if ! command -v nginx >/dev/null; then apt-get update && apt-get install -y --no-install-recommends nginx && rm -rf /var/lib/apt/lists/*; fi
+RUN chmod 0644 /app/*.py /app/nginx.conf && install -d -m 0700 -o 1004 -g 1004 /data
 
 USER 1004:1004
-CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+CMD ["python", "serve.py"]

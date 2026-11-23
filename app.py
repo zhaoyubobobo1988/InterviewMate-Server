@@ -1,44 +1,37 @@
 import asyncio
 import hashlib
-import hmac
-import json
 import logging
 import os
 import time
+from collections import Counter
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
+import numpy as np
 import soundfile as sf
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
-from fastapi.responses import StreamingResponse
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from pydantic import BaseModel, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
+from starlette.websockets import WebSocketState
 
-from answers import (
-    AnswerContext,
-    AnswerContextRequest,
-    AnswerRequest,
-    AnswerService,
-    ClientGone,
-    answer_events,
-)
-from scheduler import ContinuousScheduler, Limits, Scheduler, busy
-from users import UserRegistry
+from api_common import TraceId, authenticate, configure_auth
+from scheduler import ContinuousScheduler, Limits, Scheduler
 
 MODEL_ID = "Qwen/Qwen3-ASR-1.7B"
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024
 MAX_AUDIO_SECONDS = 300
 logger = logging.getLogger("qwen_asr_service")
 
-SSE_HEADERS = {
-    "Cache-Control": "no-cache",
-    "Connection": "keep-alive",
-    "X-Accel-Buffering": "no",
-}
+SAMPLE_RATE = 16_000
+FRAME_BYTES = SAMPLE_RATE // 10 * 2
+
+
+class ClientGone(Exception):
+    """The caller disconnected before the transcription finished."""
 
 
 def load_model():
-    import numpy as np
     import torch
     from qwen_asr import Qwen3ASRModel
 
@@ -64,24 +57,18 @@ def load_model():
 
 @asynccontextmanager
 async def lifespan(application):
-    application.state.token = os.environ["ASR_API_KEY"]
-    if not application.state.token:
-        raise RuntimeError("ASR_API_KEY must not be empty")
+    configure_auth(application)
     words = [line.strip() for line in Path(os.environ["HOTWORDS_FILE"]).read_text(encoding="utf-8").splitlines() if line.strip()]
     application.state.context = "The following words may appear in the audio: " + ", ".join(words)
     application.state.hotword_count = len(words)
     application.state.limits = Limits.from_env()
-    application.state.registry = UserRegistry(os.environ.get("ASR_USERS_FILE"))
     backend = os.environ.get("ASR_BACKEND", "transformers")
     if backend not in {"transformers", "vllm"}:
         raise ValueError("ASR_BACKEND must be transformers or vllm")
     application.state.backend = backend
-    application.state.answers = AnswerService.from_env()
+    application.state.live_receiving = Counter()
     async with AsyncExitStack() as resources:
-        await application.state.answers.start()
-        resources.push_async_callback(application.state.answers.close)
         if backend == "vllm":
-            import numpy as np
             from vllm_backend import VllmASR
 
             model = VllmASR(
@@ -109,69 +96,6 @@ async def lifespan(application):
 
 
 app = FastAPI(title="Qwen3-ASR local service", lifespan=lifespan)
-
-
-async def authenticate(authorization: Annotated[str | None, Header()] = None):
-    if authorization is None or not authorization.startswith("Bearer "):
-        raise HTTPException(401, "Invalid API key")
-    digest = hashlib.sha256(authorization[7:].encode()).hexdigest()
-    if hmac.compare_digest(digest, hashlib.sha256(app.state.token.encode()).hexdigest()):
-        return "legacy"
-    try:
-        app.state.registry.refresh()
-    except (OSError, ValueError):
-        logger.exception("User registry cannot be loaded")
-        raise busy("user_registry_unavailable", "用户凭据配置暂不可用")
-    user_id = app.state.registry.keys.get(digest)
-    if user_id is None:
-        raise HTTPException(401, "Invalid API key")
-    return user_id
-
-
-def _require_ai() -> AnswerService:
-    service = app.state.answers
-    if not service.ready:
-        raise HTTPException(503, {"code": "ai_unavailable", "message": "AI 服务未配置"})
-    return service
-
-
-def _require_context(service: AnswerService, user_id: str, context_id: str) -> AnswerContext:
-    context = service.contexts.get(user_id, context_id)
-    if context is None:
-        raise HTTPException(409, {"code": "answer_context_missing", "message": "回答上下文已失效，请重新上传"})
-    return context
-
-
-def _sse(event: dict) -> str:
-    return "data: " + json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n\n"
-
-
-async def _sse_body(events):
-    try:
-        async for event in events:
-            yield _sse(event)
-    except ClientGone:
-        return
-    finally:
-        # Propagate the close down the generator chain immediately instead of
-        # waiting for the async-generator finaliser.
-        await events.aclose()
-
-
-async def audio_answer_events(service, request, user_id, context, transcript, text):
-    """transcript -> queued -> start -> knowledge -> delta* -> done (or skipped)."""
-    inner = None
-    try:
-        yield transcript
-        if not text.strip():
-            yield {"type": "done", "skipped": True}
-            return
-        inner = answer_events(service, request, user_id, context, text)
-        async for event in inner:
-            yield event
-    finally:
-        if inner is not None:
-            await inner.aclose()
 
 
 async def _submit_audio(file, user_id, context, started_at):
@@ -202,91 +126,140 @@ async def _submit_audio(file, user_id, context, started_at):
         raise
 
 
-async def _transcribe_upload(request, file, user_id, context, started_at):
+async def _while_connected(operation, receive, disconnect_type):
     async def wait_for_disconnect():
-        while (await request.receive())["type"] != "http.disconnect":
+        while (await receive())["type"] != disconnect_type:
             pass
 
-    submitted = asyncio.create_task(_submit_audio(file, user_id, context, started_at))
+    submitted = asyncio.create_task(operation)
     disconnected = asyncio.create_task(wait_for_disconnect())
     try:
         finished, _ = await asyncio.wait((submitted, disconnected), return_when=asyncio.FIRST_COMPLETED)
         if submitted in finished:
             return submitted.result()
-        raise HTTPException(499, "Client disconnected")
+        raise ClientGone()
     finally:
         submitted.cancel()
         disconnected.cancel()
         await asyncio.gather(submitted, disconnected, return_exceptions=True)
 
 
+async def _transcribe_upload(request, file, user_id, context, started_at):
+    try:
+        return await _while_connected(
+            _submit_audio(file, user_id, context, started_at), request.receive, "http.disconnect"
+        )
+    except ClientGone as error:
+        raise HTTPException(499, "Client disconnected") from error
+
+
+class LiveCommit(BaseModel):
+    type: Literal["commit"]
+    model: str = Field(max_length=256)
+    question_id: TraceId | None = None
+    prompt: str = Field(default="", max_length=4000)
+
+
+async def _receive_live(socket, user_id):
+    counts = app.state.live_receiving
+    limits = app.state.limits
+    if counts[user_id] >= limits.max_per_user or counts.total() >= limits.max_pending:
+        raise HTTPException(503, "实时转写连接已满")
+    counts[user_id] += 1
+    try:
+        pcm = bytearray()
+        while True:
+            message = await asyncio.wait_for(socket.receive(), timeout=15)
+            if message["type"] == "websocket.disconnect":
+                raise ClientGone()
+            frame = message.get("bytes")
+            if frame is None:
+                if not pcm:
+                    raise HTTPException(400, "没有收到音频帧")
+                return pcm, LiveCommit.model_validate_json(message.get("text"))
+            if len(frame) != FRAME_BYTES:
+                raise HTTPException(400, "实时音频须为 100 ms 的 16 kHz 单声道 PCM 帧")
+            if len(pcm) + len(frame) > 2 * SAMPLE_RATE * MAX_AUDIO_SECONDS:
+                raise HTTPException(400, "录音最长为 300 秒")
+            pcm.extend(frame)
+    finally:
+        counts[user_id] -= 1
+        if not counts[user_id]:
+            del counts[user_id]
+
+
+async def _finish_live(socket, user_id, pcm, commit):
+    if commit.model != MODEL_ID:
+        raise HTTPException(400, "Unsupported model")
+    context = app.state.context
+    if commit.prompt.strip():
+        context += "\n" + commit.prompt.strip()
+    scheduler = app.state.scheduler
+    job = await scheduler.enqueue(
+        user_id, len(pcm) / (2 * SAMPLE_RATE),
+        lambda: np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768,
+        context, time.perf_counter(),
+    )
+    try:
+        response = await asyncio.shield(job.future)
+    except asyncio.CancelledError:
+        scheduler.cancel(job)
+        raise
+    ids = {"question_id": commit.question_id, "request_id": response["request_id"]}
+    await socket.send_json({
+        "type": "transcript",
+        "text": response["result"].text,
+        "elapsedMs": response["elapsed_ms"],
+        "requestId": response["request_id"],
+        "queueMs": response["queue_ms"],
+        "inferenceMs": response["inference_ms"],
+        **ids,
+    })
+    await socket.send_json({"type": "done", **ids})
+
+
+@app.websocket("/v1/audio/live")
+async def live_audio(socket: WebSocket):
+    try:
+        user_id = await authenticate(socket)
+    except HTTPException:
+        await socket.close(code=1008)
+        return
+    await socket.accept()
+    try:
+        pcm, commit = await _receive_live(socket, user_id)
+        await _while_connected(
+            _finish_live(socket, user_id, pcm, commit), socket.receive, "websocket.disconnect"
+        )
+    except (ClientGone, WebSocketDisconnect):
+        return
+    except ValidationError:
+        await socket.send_json({"type": "error", "message": "实时转写提交指令无效"})
+    except asyncio.TimeoutError:
+        await socket.send_json({"type": "error", "message": "等待实时音频超时"})
+    except HTTPException as error:
+        detail = error.detail if isinstance(error.detail, dict) else {"message": error.detail}
+        await socket.send_json({**detail, "type": "error"})
+    except Exception:
+        logger.exception("Live ASR failed")
+        await socket.send_json({"type": "error", "message": "实时转写处理失败"})
+    if socket.client_state != WebSocketState.DISCONNECTED:
+        await socket.close()
+
+
 @app.get("/health")
 async def health():
-    service = app.state.answers
     return {"status": "ready", "model": MODEL_ID, "backend": app.state.backend,
+            "live_asr": True,
             "hotword_count": app.state.hotword_count,
             "scheduler": {"queued": app.state.scheduler.queued, "running": app.state.scheduler.running,
                           "waiting_for_capacity": app.state.scheduler.waiting_for_capacity,
-                          "batch_size": app.state.limits.batch_size},
-            "ai": {"ready": service.ready, "model": service.model}}
+                          "batch_size": app.state.limits.batch_size}}
 
 
 @app.get("/v1/asr/status")
 async def status(user_id: Annotated[str, Depends(authenticate)]):
     return app.state.scheduler.snapshot(user_id, admin=user_id == "legacy")
-
-
-@app.post("/v1/answer-context")
-async def answer_context(payload: AnswerContextRequest, user_id: Annotated[str, Depends(authenticate)]):
-    service = _require_ai()
-    context = AnswerContext.build(user_id, payload)
-    service.contexts.put(context)
-    return {"contextId": context.context_id, "model": service.model,
-            "ready": service.ready, "chunkCount": len(context.chunks)}
-
-
-@app.post("/v1/answers")
-async def answers(payload: AnswerRequest, request: Request, user_id: Annotated[str, Depends(authenticate)]):
-    service = _require_ai()
-    context = _require_context(service, user_id, payload.contextId)
-    events = answer_events(service, request, user_id, context, payload.question)
-    return StreamingResponse(_sse_body(events), media_type="text/event-stream", headers=SSE_HEADERS)
-
-
-@app.post("/v1/audio/answers")
-async def audio_answers(
-    request: Request,
-    user_id: Annotated[str, Depends(authenticate)],
-    file: Annotated[UploadFile, File()],
-    context_id: Annotated[str, Form(alias="contextId", max_length=128)],
-    model: Annotated[str, Form(max_length=256)] = MODEL_ID,
-    response_format: Annotated[str, Form(max_length=20)] = "json",
-    prompt: Annotated[str, Form(max_length=4000)] = "",
-):
-    start = time.perf_counter()
-    service = _require_ai()
-    context = _require_context(service, user_id, context_id)
-    if model != MODEL_ID:
-        raise HTTPException(400, "Unsupported model")
-    if response_format != "json":
-        raise HTTPException(400, "Only response_format=json is supported")
-    asr_context = app.state.context
-    if prompt.strip():
-        asr_context += "\n" + prompt.strip()
-
-    response = await _transcribe_upload(request, file, user_id, asr_context, start)
-    result = response.pop("result")
-    transcript = {
-        "type": "transcript",
-        "text": result.text,
-        "elapsedMs": response["elapsed_ms"],
-        "requestId": response["request_id"],
-        "queueMs": response["queue_ms"],
-        "inferenceMs": response["inference_ms"],
-    }
-    return StreamingResponse(
-        _sse_body(audio_answer_events(service, request, user_id, context, transcript, result.text)),
-        media_type="text/event-stream", headers=SSE_HEADERS)
 
 
 @app.post("/v1/audio/transcriptions")
@@ -297,6 +270,7 @@ async def transcribe(
     model: Annotated[str, Form(max_length=256)] = MODEL_ID,
     response_format: Annotated[str, Form(max_length=20)] = "json",
     prompt: Annotated[str, Form(max_length=4000)] = "",
+    question_id: Annotated[str | None, Form(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")] = None,
 ):
     start = time.perf_counter()
     if model != MODEL_ID:
@@ -312,6 +286,7 @@ async def transcribe(
     return {
         "text": result.text,
         "language": result.language,
+        "question_id": question_id,
         **response,
         "context_sha256": hashlib.sha256(context.encode()).hexdigest(),
     }

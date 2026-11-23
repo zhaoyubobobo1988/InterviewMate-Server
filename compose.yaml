@@ -7,6 +7,7 @@ services:
     env_file: .env
     environment:
       MODEL_PATH: /models/Qwen3-ASR-1.7B
+      ANSWER_CONTEXT_DB: /data/answer-context.sqlite3
       HOTWORDS_FILE: /app/hotwords.txt
       ASR_USERS_FILE: /app/users/registry.json
       ASR_BATCH_SIZE: ${ASR_BATCH_SIZE:-32}
@@ -21,12 +22,13 @@ services:
       - ./models:/models:ro
       - ./hotwords.txt:/app/hotwords.txt:ro
       - ./users:/app/users:ro
+      - answer-contexts:/data
     read_only: true
     tmpfs:
       - /tmp:size=1g,mode=1777
     shm_size: 2gb
     mem_limit: 24g
-    cpus: 4
+    cpus: 8
     deploy:
       resources:
         reservations:
@@ -40,3 +42,6 @@ services:
       timeout: 5s
       start_period: 180s
       retries: 5
+
+volumes:
+  answer-contexts:

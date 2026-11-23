@@ -1,25 +1,23 @@
 import asyncio
 import hashlib
-import io
 import json
 import os
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
-import numpy as np
-import soundfile as sf
 from fastapi.testclient import TestClient
 
 import answers as answers_module
-import app as service
+import answer_worker as service
+from users import UserRegistry
 from answers import (
     AnswerService,
-    answer_events,
+    ContextStore,
+    AnswerRequest,
     bm25_scores,
     search,
     tokenize,
@@ -187,13 +185,11 @@ class RetrievalTests(unittest.TestCase):
 
 
 class _Harness(unittest.TestCase):
-    """TestClient with a mocked AI transport and a mocked ASR model."""
+    """Answer API with a mocked upstream transport."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        words = Path(self.tmp.name) / "words.txt"
-        words.write_text("MySQL\nRedis\n", encoding="utf-8")
 
         self.tokens = {"alice": "tok-alice", "bob": "tok-bob"}
         registry = Path(self.tmp.name) / "users.json"
@@ -204,7 +200,7 @@ class _Harness(unittest.TestCase):
 
         env = patch.dict(os.environ, {
             "ASR_API_KEY": "test-secret",
-            "HOTWORDS_FILE": str(words),
+            "ANSWER_CONTEXT_DB": str(Path(self.tmp.name) / "contexts.sqlite3"),
             "ASR_USERS_FILE": str(registry),
         }, clear=False)
         env.start()
@@ -213,19 +209,12 @@ class _Harness(unittest.TestCase):
         self.requests = []
         self.response_factory = lambda request: httpx.Response(
             200, headers={"content-type": "text/event-stream"}, stream=_Stream(success_parts()))
-        self.streams = []
         transport = httpx.MockTransport(self._handle)
         self.http = httpx.AsyncClient(transport=transport, base_url="https://api.deepseek.com")
         self.ai = AnswerService(AI_KEY, "https://api.deepseek.com", "deepseek-flash", client=self.http)
         factory = patch.object(answers_module.AnswerService, "from_env", lambda: self.ai)
         factory.start()
         self.addCleanup(factory.stop)
-
-        self.engine = SimpleNamespace(transcribe=lambda **kwargs: [
-            SimpleNamespace(text="你了解 MySQL 吗？", language="Chinese")])
-        loader = patch.object(service, "load_model", return_value=self.engine)
-        loader.start()
-        self.addCleanup(loader.stop)
 
         self.client = TestClient(service.app)
         self.client.__enter__()
@@ -260,14 +249,6 @@ class _Harness(unittest.TestCase):
             if line.startswith("data:"):
                 parsed.append(json.loads(line[5:].strip()))
         return parsed
-
-    @staticmethod
-    def wav(seconds=1, rate=16000, channels=1):
-        content = io.BytesIO()
-        shape = (int(rate * seconds), channels)
-        sf.write(content, np.zeros(shape), rate, format="WAV", subtype="PCM_16")
-        return content.getvalue()
-
 
 class ContextTests(_Harness):
     def test_context_returns_random_id_and_hides_key(self):
@@ -306,12 +287,24 @@ class ContextTests(_Harness):
         self.assertEqual(stolen.json()["detail"]["code"], "answer_context_missing")
         self.assertEqual(self.requests, [])
 
-    def test_new_context_replaces_previous_one(self):
-        first = self.new_context("alice")
-        second = self.new_context("alice")
+    def test_multiple_versions_survive_lifespan_restart(self):
+        first = self.new_context("alice", enabled=True)
+        second = self.new_context("alice", enabled=False)
         self.assertNotEqual(first, second)
-        stale = self.client.post("/v1/answers", json={"question": "你好", "contextId": first}, headers=self.headers())
-        self.assertEqual(stale.status_code, 409)
+        with TestClient(service.app) as restarted:
+            for context_id, enabled in ((first, True), (second, False)):
+                response = restarted.post("/v1/answers/stream", json={
+                    "question": "MySQL", "contextId": context_id,
+                }, headers=self.headers())
+                self.assertEqual(response.status_code, 200, response.text)
+                knowledge = next(event for event in self.events(response) if event["type"] == "knowledge")
+                self.assertEqual(knowledge["enabled"], enabled)
+                self.assertEqual(bool(knowledge["sources"]), enabled)
+
+    def test_answer_routes_authenticate_independently(self):
+        self.assertEqual(self.client.post("/v1/answer-context", json=context_payload()).status_code, 401)
+        self.assertEqual(self.client.post("/v1/answers/stream", json={"question": "题目", "contextId": "x"}).status_code, 401)
+        self.assertEqual(self.client.get("/v1/answers/health").status_code, 401)
 
     def test_question_limits(self):
         context_id = self.new_context("alice")
@@ -330,8 +323,9 @@ class StreamTests(_Harness):
             self.assertEqual(response.status_code, 200)
             self.assertTrue(response.headers["content-type"].startswith("text/event-stream"))
             events = self.events(response)
-        self.assertEqual([e["type"] for e in events],
-                         ["queued", "start", "knowledge", "delta", "delta", "delta", "done"])
+        self.assertEqual([e["type"] for e in events[:3]], ["queued", "start", "knowledge"])
+        self.assertTrue(all(e["type"] == "delta" for e in events[3:-1]))
+        self.assertEqual(events[-1]["type"], "done")
         self.assertEqual(events[0]["question"], "MySQL 为什么用 B+ 树？")
         self.assertEqual(events[1]["model"], "deepseek-flash")
         self.assertEqual(events[1]["styleName"], "结构化")
@@ -347,6 +341,7 @@ class StreamTests(_Harness):
                                 headers=self.headers()) as response:
             self.events(response)
         self.assertEqual(len(self.requests), 1)
+        self.assertEqual(self.requests[0].headers["accept-encoding"], "gzip")
         body = json.loads(self.requests[0].content)
         self.assertTrue(body["stream"])
         self.assertEqual(body["thinking"], {"type": "disabled"})
@@ -439,223 +434,151 @@ class StreamTests(_Harness):
         self.assertEqual(knowledge["sources"], [])
 
 
-class AudioAnswerTests(_Harness):
-    def post_audio(self, context_id, user="alice", seconds=1):
-        return self.client.stream(
-            "POST", "/v1/audio/answers",
-            files={"file": ("speech.wav", self.wav(seconds=seconds), "audio/wav")},
-            data={"contextId": context_id, "model": service.MODEL_ID},
-            headers=self.headers(user),
+class AnswerConcurrencyInterfaceTests(unittest.IsolatedAsyncioTestCase):
+    def state(self, upstream_client, max_active=200, max_waiting=300, timeout=30):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        registry = UserRegistry(None)
+        registry.keys[hashlib.sha256(b"tok-alice").hexdigest()] = "alice"
+        return SimpleNamespace(
+            registry=registry, token="other-token",
+            contexts=ContextStore(Path(directory.name) / "context.sqlite3"),
+            answers=AnswerService(AI_KEY, "", "deepseek-flash", client=upstream_client),
+            capacity=service.AnswerCapacity(max_active, max_waiting, timeout),
         )
 
-    def test_transcript_then_answer_in_one_request(self):
-        context_id = self.new_context("alice")
-        with self.post_audio(context_id) as response:
-            self.assertEqual(response.status_code, 200)
-            events = self.events(response)
-        self.assertEqual(events[0]["type"], "transcript")
-        self.assertEqual(events[0]["text"], "你了解 MySQL 吗？")
-        for field in ("elapsedMs", "requestId", "queueMs", "inferenceMs"):
-            self.assertIn(field, events[0])
-        self.assertEqual([e["type"] for e in events[1:]],
-                         ["queued", "start", "knowledge", "delta", "delta", "delta", "done"])
-        self.assertEqual(events[1]["question"], "你了解 MySQL 吗？")
-        body = json.loads(self.requests[0].content)
-        self.assertIn("你了解 MySQL 吗？", body["messages"][-1]["content"])
+    async def test_ten_same_identity_requests_overlap_and_keep_responses_separate(self):
+        questions = [f"question-{index:02d}" for index in range(10)]
+        streams = {}
+        all_open = asyncio.Event()
 
-    def test_long_audio_accepted_up_to_300_seconds(self):
-        context_id = self.new_context("alice")
-        for seconds in (31, 180, 300):
-            with self.post_audio(context_id, seconds=seconds) as response:
-                self.assertEqual(response.status_code, 200)
-                events = self.events(response)
-            self.assertEqual(events[0]["type"], "transcript")
-            self.assertIn("done", [event["type"] for event in events])
-
-    def test_long_audio_over_300_seconds_rejected(self):
-        context_id = self.new_context("alice")
-        with self.post_audio(context_id, seconds=300.1) as response:
-            self.assertEqual(response.status_code, 400)
-            self.assertIn("300 seconds", response.read().decode())
-
-    def test_empty_transcript_skips_ai(self):
-        self.engine.transcribe = lambda **kwargs: [SimpleNamespace(text="   ", language=None)]
-        context_id = self.new_context("alice")
-        with self.post_audio(context_id) as response:
-            events = self.events(response)
-        self.assertEqual(events[0]["type"], "transcript")
-        self.assertEqual(events[1], {"type": "done", "skipped": True})
-        self.assertEqual(self.requests, [])
-
-    def test_audio_requires_context_and_ai(self):
-        self.assertEqual(self.client.post("/v1/audio/answers",
-                                          files={"file": ("s.wav", self.wav(), "audio/wav")},
-                                          data={"contextId": "ctx_missing"},
-                                          headers=self.headers()).status_code, 409)
-
-
-class LegacyTests(_Harness):
-    def test_legacy_transcription_still_works(self):
-        response = self.client.post("/v1/audio/transcriptions",
-                                    files={"file": ("speech.wav", self.wav(), "audio/wav")},
-                                    data={"model": service.MODEL_ID},
-                                    headers=self.headers())
-        self.assertEqual(response.status_code, 200)
-        body = response.json()
-        self.assertEqual(body["text"], "你了解 MySQL 吗？")
-        self.assertIn("request_id", body)
-
-    def test_legacy_rejects_bad_key(self):
-        response = self.client.post("/v1/audio/transcriptions",
-                                    files={"file": ("speech.wav", self.wav(), "audio/wav")},
-                                    headers={"Authorization": "Bearer nope"})
-        self.assertEqual(response.status_code, 401)
-
-    def test_health_reports_ai_block(self):
-        body = self.client.get("/health").json()
-        self.assertEqual(body["status"], "ready")
-        self.assertEqual(body["ai"], {"ready": True, "model": "deepseek-flash"})
-
-
-class UnconfiguredAITests(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        words = Path(self.tmp.name) / "words.txt"
-        words.write_text("MySQL\n", encoding="utf-8")
-        env = patch.dict(os.environ, {"ASR_API_KEY": "test-secret", "HOTWORDS_FILE": str(words)}, clear=False)
-        env.start()
-        self.addCleanup(env.stop)
-        self.ai = AnswerService("", "https://api.deepseek.com", "deepseek-flash")
-        factory = patch.object(answers_module.AnswerService, "from_env", lambda: self.ai)
-        factory.start()
-        self.addCleanup(factory.stop)
-        engine = SimpleNamespace(transcribe=lambda **kwargs: [SimpleNamespace(text="旧接口可用", language=None)])
-        loader = patch.object(service, "load_model", return_value=engine)
-        loader.start()
-        self.addCleanup(loader.stop)
-        self.client = TestClient(service.app)
-        self.client.__enter__()
-        self.addCleanup(self.client.__exit__, None, None, None)
-
-    def test_new_endpoints_return_503(self):
-        headers = {"Authorization": "Bearer test-secret"}
-        self.assertEqual(self.client.post("/v1/answer-context", json=context_payload(), headers=headers).status_code, 503)
-        self.assertEqual(self.client.post("/v1/answers", json={"question": "hi", "contextId": "x"},
-                                          headers=headers).status_code, 503)
-
-    def test_health_ready_without_ai(self):
-        body = self.client.get("/health").json()
-        self.assertEqual(body["status"], "ready")
-        self.assertFalse(body["ai"]["ready"])
-
-    def test_legacy_transcription_unaffected(self):
-        content = io.BytesIO()
-        sf.write(content, np.zeros((16000, 1)), 16000, format="WAV", subtype="PCM_16")
-        response = self.client.post("/v1/audio/transcriptions",
-                                    files={"file": ("s.wav", content.getvalue(), "audio/wav")},
-                                    headers={"Authorization": "Bearer test-secret"})
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["text"], "旧接口可用")
-
-
-class ConcurrencyTests(unittest.IsolatedAsyncioTestCase):
-    def _service(self, delay=0.02):
-        self.seen = []
-        self.stream_holder = []
-
-        def handler(request):
-            self.seen.append(time.perf_counter())
-            stream = _Stream(success_parts(("a", "b")), delay=delay)
-            self.stream_holder.append(stream)
+        async def upstream(request):
+            question = json.loads(request.content)["messages"][-1]["content"]
+            self.assertIn(question, questions)
+            self.assertNotIn(question, streams)
+            stream = _Stream(success_parts((f"{question}:first", f"{question}:last")))
+            streams[question] = stream
+            if len(streams) == len(questions):
+                all_open.set()
+            await all_open.wait()
             return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=stream)
 
-        client = httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="https://api.deepseek.com")
-        self.addAsyncCleanup(client.aclose)
-        return AnswerService(AI_KEY, "https://api.deepseek.com", "deepseek-flash", client=client)
+        async with (
+            httpx.AsyncClient(transport=httpx.MockTransport(upstream), base_url="https://api.deepseek.com") as upstream_client,
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=service.app), base_url="http://test",
+                              headers={"Authorization": "Bearer tok-alice"}) as client,
+        ):
+            state = self.state(upstream_client)
+            with patch.object(service.app, "state", state):
+                registered = await client.post("/v1/answer-context", json=context_payload(enabled=False))
+                self.assertEqual(registered.status_code, 200, registered.text)
+                context_id = registered.json()["contextId"]
+                responses = await asyncio.wait_for(asyncio.gather(*(
+                    client.post("/v1/answers/stream", json={
+                        "question": question, "contextId": context_id,
+                        "question_id": question, "request_id": f"asr-{question}",
+                    }) for question in questions
+                )), timeout=8)
 
-    @staticmethod
-    def _context(user):
-        return answers_module.AnswerContext(
-            context_id="ctx_" + user, user_id=user, system_prompt="", style_name="默认",
-            knowledge_enabled=False, knowledge_strict=False, top_k=3, chunks=())
+        self.assertEqual(state.capacity.active, 0)
+        self.assertEqual(len({response.headers["x-request-id"] for response in responses}), 10)
+        for question, response in zip(questions, responses):
+            self.assertEqual(response.status_code, 200, response.text)
+            events = [json.loads(line[5:]) for line in response.iter_lines() if line.startswith("data:")]
+            self.assertEqual([e["type"] for e in events[:3]], ["queued", "start", "knowledge"])
+            self.assertTrue(all(e["question_id"] == question and e["request_id"] == f"asr-{question}"
+                                and e["answer_request_id"] == response.headers["x-request-id"] for e in events))
+            self.assertEqual("".join(event["delta"] for event in events if event["type"] == "delta"),
+                             f"{question}:first{question}:last")
+            self.assertEqual(events[-1]["type"], "done")
+            self.assertTrue(streams[question].closed)
 
-    async def _collect(self, service_, user, log):
-        async for event in answer_events(service_, None, user, self._context(user), "问题"):
-            log.append((user, event["type"], time.perf_counter()))
+    async def test_overload_http_503_and_existing_waiter_times_out(self):
+        async with httpx.AsyncClient() as unused_upstream:
+            state = self.state(unused_upstream, max_active=1, max_waiting=1, timeout=0.01)
+            context = answers_module.AnswerContext.build(
+                "alice", answers_module.AnswerContextRequest.model_validate(context_payload(enabled=False)))
+            state.contexts.put(context)
+            active = state.capacity.reserve()
+            with patch.object(service.app, "state", state):
+                payload = AnswerRequest(question="queued", contextId=context.context_id)
+                waiting = await service.answers(payload, "alice")
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=service.app), base_url="http://test",
+                    headers={"Authorization": "Bearer tok-alice"},
+                ) as client:
+                    rejected = await client.post("/v1/answers/stream", json=payload.model_dump())
+                self.assertEqual(rejected.status_code, 503)
+                self.assertEqual(rejected.headers["retry-after"], "1")
+                self.assertEqual(rejected.json()["detail"]["code"], "answer_overloaded")
+                sent = []
 
-    async def test_same_user_is_serialised(self):
-        service_ = self._service()
-        log = []
-        await asyncio.gather(self._collect(service_, "alice", log), self._collect(service_, "alice", log))
-        # queued is emitted before the lock; start marks real serialisation.
-        self.assertEqual(len([t for _, kind, t in log if kind == "queued"]), 2)
-        first_done = min(t for _, kind, t in log if kind == "done")
-        second_start = max(t for _, kind, t in log if kind == "start")
-        self.assertGreater(second_start, first_done)
-        self.assertEqual(len(self.seen), 2)
+                async def receive():
+                    await asyncio.Future()
 
-    async def test_different_users_run_in_parallel(self):
-        service_ = self._service()
-        log = []
-        await asyncio.gather(self._collect(service_, "alice", log), self._collect(service_, "bob", log))
-        second_start = max(t for _, kind, t in log if kind == "start")
-        first_done = min(t for _, kind, t in log if kind == "done")
-        self.assertLess(second_start, first_done)
-        self.assertEqual(len(self.seen), 2)
+                async def send(message):
+                    sent.append(message)
 
-    async def test_cancel_while_waiting_does_not_leak_lock(self):
-        service_ = self._service(delay=0.05)
-        first = answer_events(service_, None, "alice", self._context("alice"), "问题")
-        for _ in range(4):  # queued, start, knowledge, first delta -> upstream open
-            await anext(first)
-        lock = service_.lock_for("alice")
-        self.assertTrue(lock.locked())
-        second = answer_events(service_, None, "alice", self._context("alice"), "问题")
-        await anext(second)  # queued is emitted before the lock is attempted
-        task = asyncio.create_task(anext(second))  # now blocked on the per-user lock
-        await asyncio.sleep(0.05)
-        task.cancel()
-        with self.assertRaises(asyncio.CancelledError):
-            await task
-        self.assertTrue(lock.locked())
-        await first.aclose()
-        self.assertFalse(lock.locked())
-        self.assertTrue(self.stream_holder[0].closed)
+                await waiting({"type": "http", "asgi": {"spec_version": "2.3"}}, receive, send)
+            events = b"".join(m.get("body", b"") for m in sent)
+            self.assertIn(b"answer_queue_timeout", events)
+            self.assertEqual(state.capacity.active, 1)
+            self.assertEqual(len(state.capacity.waiting), 0)
+            state.capacity.release(active)
+            self.assertEqual(state.capacity.active, 0)
 
-    async def test_closing_mid_stream_releases_lock_and_closes_upstream(self):
-        service_ = self._service(delay=0.05)
-        events = answer_events(service_, None, "alice", self._context("alice"), "问题")
-        await anext(events)  # queued
-        await anext(events)  # start
-        await anext(events)  # knowledge
-        await anext(events)  # first delta -> upstream stream open
-        await events.aclose()
-        self.assertFalse(service_.lock_for("alice").locked())
-        self.assertTrue(self.stream_holder[0].closed)
+    async def test_disconnect_closes_only_one_same_identity_stream(self):
+        streams = {}
 
-    async def test_closing_outer_sse_body_releases_lock(self):
-        service_ = self._service(delay=0.05)
-        body = service._sse_body(answer_events(service_, None, "alice", self._context("alice"), "问题"))
-        for _ in range(4):  # queued, start, knowledge, first delta
-            await anext(body)
-        self.assertTrue(service_.lock_for("alice").locked())
-        await body.aclose()
-        self.assertFalse(service_.lock_for("alice").locked())
-        self.assertTrue(self.stream_holder[0].closed)
+        def upstream(request):
+            question = json.loads(request.content)["messages"][-1]["content"]
+            streams[question] = _Stream(success_parts((question, "last")))
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=streams[question])
 
-    async def test_closing_sse_body_cascades_through_audio_layer(self):
-        service_ = self._service(delay=0.05)
-        transcript = {"type": "transcript", "text": "问题", "elapsedMs": 1,
-                      "requestId": "r1", "queueMs": 0, "inferenceMs": 1}
-        inner = service.audio_answer_events(service_, None, "alice", self._context("alice"), transcript, "问题")
-        body = service._sse_body(inner)
-        for _ in range(5):  # transcript, queued, start, knowledge, first delta
-            await anext(body)
-        self.assertTrue(service_.lock_for("alice").locked())
-        await body.aclose()
-        self.assertFalse(service_.lock_for("alice").locked())
-        self.assertTrue(self.stream_holder[0].closed)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(upstream), base_url="https://api.deepseek.com") as http:
+            state = self.state(http, max_active=2)
+            context = answers_module.AnswerContext.build(
+                "alice", answers_module.AnswerContextRequest.model_validate(context_payload(enabled=False)))
+            state.contexts.put(context)
+            first_delta = {"abort": asyncio.Event(), "keep": asyncio.Event()}
+            unblock_keep = asyncio.Event()
+            received = {"abort": [], "keep": []}
+
+            async def run(question):
+                response = await service.answers(AnswerRequest(question=question, contextId=context.context_id), "alice")
+
+                async def receive():
+                    if question == "abort":
+                        await first_delta["abort"].wait()
+                        await first_delta["keep"].wait()
+                        return {"type": "http.disconnect"}
+                    await asyncio.Future()
+
+                async def send(message):
+                    body = message.get("body", b"")
+                    received[question].append(body)
+                    if b'"type":"delta"' in body and not first_delta[question].is_set():
+                        first_delta[question].set()
+                        if question == "abort":
+                            await asyncio.Future()
+                        await unblock_keep.wait()
+
+                await response({"type": "http", "asgi": {"spec_version": "2.3"}}, receive, send)
+
+            with patch.object(service.app, "state", state):
+                keep = asyncio.create_task(run("keep"))
+                try:
+                    await asyncio.wait_for(run("abort"), timeout=5)
+                    self.assertTrue(streams["abort"].closed)
+                    self.assertFalse(streams["keep"].closed)
+                    self.assertEqual(state.capacity.active, 1)
+                finally:
+                    unblock_keep.set()
+                    await asyncio.wait_for(keep, timeout=5)
+            self.assertIn(b'"type":"done"', b"".join(received["keep"]))
+            self.assertNotIn(b'"type":"done"', b"".join(received["abort"]))
+            self.assertTrue(streams["keep"].closed)
+            self.assertEqual(state.capacity.active, 0)
 
 
 if __name__ == "__main__":

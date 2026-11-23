@@ -6,23 +6,26 @@ server environment only and is never echoed in responses or events.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import math
 import os
 import re
 import secrets
+import sqlite3
 import unicodedata
 from collections import Counter
-from dataclasses import dataclass
+from contextlib import closing
+from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any, AsyncIterator, Optional, Sequence
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
+from api_common import TraceId
+
 AI_DEFAULT_BASE_URL = "https://api.deepseek.com"
 AI_DEFAULT_MODEL = "deepseek-flash"
-
 MAX_CHUNKS = 5000
 MAX_SYSTEM_PROMPT = 12000
 MAX_STYLE_NAME = 80
@@ -149,6 +152,8 @@ class AnswerRequest(BaseModel):
 
     question: str = Field(min_length=1, max_length=MAX_QUESTION)
     contextId: str = Field(min_length=1, max_length=128)
+    question_id: TraceId | None = None
+    request_id: TraceId | None = None
 
 
 # --------------------------------------------------------------------------- #
@@ -212,22 +217,45 @@ class AnswerContext:
 
 
 class ContextStore:
-    """One immutable context per identity; the newest upload wins."""
+    """Durable, immutable context versions owned by the authenticated user."""
 
-    def __init__(self) -> None:
-        self._by_user: dict[str, AnswerContext] = {}
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS answer_contexts (
+                    user_id TEXT NOT NULL,
+                    context_id TEXT NOT NULL,
+                    snapshot TEXT NOT NULL,
+                    PRIMARY KEY (user_id, context_id)
+                )
+            """)
 
     def put(self, context: AnswerContext) -> None:
-        self._by_user[context.user_id] = context
+        snapshot = json.dumps(asdict(context), ensure_ascii=False, separators=(",", ":"))
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute(
+                "INSERT INTO answer_contexts (user_id, context_id, snapshot) VALUES (?, ?, ?)",
+                (context.user_id, context.context_id, snapshot),
+            )
 
     def get(self, user_id: str, context_id: str) -> Optional[AnswerContext]:
-        context = self._by_user.get(user_id)
-        if context is None or context.context_id != context_id:
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute(
+                "SELECT snapshot FROM answer_contexts WHERE user_id = ? AND context_id = ?",
+                (user_id, context_id),
+            ).fetchone()
+        if row is None:
             return None
-        return context
-
-    def clear(self) -> None:
-        self._by_user.clear()
+        snapshot = json.loads(row[0])
+        snapshot["chunks"] = tuple(
+            StoredChunk(**{**item, "tokens": tuple(item["tokens"]),
+                           "counts": tuple(tuple(pair) for pair in item["counts"])})
+            for item in snapshot["chunks"]
+        )
+        return AnswerContext(**snapshot)
 
 
 # --------------------------------------------------------------------------- #
@@ -309,26 +337,23 @@ class UpstreamError(Exception):
         self.message = message
 
 
-class ClientGone(Exception):
-    """The caller disconnected while waiting for the per-user lock."""
-
-
 class AnswerService:
-    def __init__(self, api_key: str, base_url: str, model: str, client: Optional[httpx.AsyncClient] = None) -> None:
+    def __init__(
+        self, api_key: str, base_url: str, model: str,
+        client: Optional[httpx.AsyncClient] = None,
+    ) -> None:
         self.api_key = api_key or ""
         self.base_url = base_url or AI_DEFAULT_BASE_URL
         self.model = model or AI_DEFAULT_MODEL
         self._client = client
         self._owns_client = client is None
-        self.contexts = ContextStore()
-        self._locks: dict[str, asyncio.Lock] = {}
 
     @classmethod
     def from_env(cls) -> "AnswerService":
         return cls(
             api_key=os.environ.get("AI_API_KEY", ""),
             base_url=os.environ.get("AI_API_BASE_URL", "") or AI_DEFAULT_BASE_URL,
-            model=os.environ.get("AI_MODEL", "") or AI_DEFAULT_MODEL,
+            model=os.environ.get("AI_MODEL") or AI_DEFAULT_MODEL,
         )
 
     @property
@@ -342,6 +367,10 @@ class AnswerService:
                 base_url=self.base_url,
                 headers=headers,
                 timeout=httpx.Timeout(60.0, connect=10.0),
+                limits=httpx.Limits(
+                    max_connections=200,
+                    max_keepalive_connections=20,
+                ),
             )
 
     async def close(self) -> None:
@@ -349,25 +378,23 @@ class AnswerService:
             await self._client.aclose()
             self._client = None
 
-    def lock_for(self, user_id: str) -> asyncio.Lock:
-        lock = self._locks.get(user_id)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._locks[user_id] = lock
-        return lock
-
-    async def iter_deltas(self, messages: Sequence[dict[str, str]]) -> AsyncIterator[str]:
-        """Yield upstream content deltas; never retries and never buffers the whole answer."""
-        if self._client is None:
-            raise UpstreamError("ai_unavailable", "AI 服务未配置")
-        payload = {
+    def iter_deltas(self, messages: Sequence[dict[str, str]]) -> AsyncIterator[str]:
+        return self.iter_completion({
             "model": self.model,
             "messages": list(messages),
             "stream": True,
             "thinking": {"type": "disabled"},
-        }
+        })
+
+    async def iter_completion(self, payload: dict[str, Any]) -> AsyncIterator[str]:
+        """Read an OpenAI-compatible stream without retrying or buffering the full answer."""
+        if self._client is None:
+            raise UpstreamError("ai_unavailable", "AI 服务未配置")
         try:
-            async with self._client.stream("POST", "/chat/completions", json=payload) as response:
+            # Prefer gzip for streaming: keep compression without requesting Brotli.
+            async with self._client.stream(
+                "POST", "/chat/completions", json=payload, headers={"Accept-Encoding": "gzip"},
+            ) as response:
                 if response.status_code != 200:
                     await response.aread()
                     raise UpstreamError(f"ai_http_{response.status_code}", f"上游服务返回 HTTP {response.status_code}")
@@ -386,7 +413,9 @@ class AnswerService:
                         event = json.loads(data)
                     except json.JSONDecodeError as exc:
                         raise UpstreamError("ai_bad_event", "上游流式数据格式错误") from exc
-                    if isinstance(event, dict) and event.get("error"):
+                    if not isinstance(event, dict):
+                        raise UpstreamError("ai_bad_event", "上游流式数据格式错误")
+                    if event.get("error"):
                         raise UpstreamError("ai_upstream_error", "上游返回错误")
                     choices = event.get("choices") or []
                     if not choices:
@@ -400,69 +429,3 @@ class AnswerService:
         except httpx.RequestError as exc:
             # Never surface the request URL or credentials from the transport error.
             raise UpstreamError("ai_unreachable", "AI 服务连接失败") from exc
-
-
-# --------------------------------------------------------------------------- #
-# Event streams
-# --------------------------------------------------------------------------- #
-async def _acquire(lock: asyncio.Lock, request: Any) -> None:
-    if not lock.locked():
-        await lock.acquire()
-        return
-    while True:
-        try:
-            await asyncio.wait_for(lock.acquire(), timeout=0.2)
-            return
-        except asyncio.TimeoutError:
-            if request is not None and await request.is_disconnected():
-                raise ClientGone()
-
-
-async def answer_events(
-    service: AnswerService,
-    request: Any,
-    user_id: str,
-    context: AnswerContext,
-    question: str,
-) -> AsyncIterator[dict[str, Any]]:
-    """queued -> start -> knowledge -> delta* -> done, or error.
-
-    ``queued`` is emitted before the per-user lock is taken so the client can
-    show the pending state immediately; ``start`` is emitted once the lock is
-    actually held.
-    """
-    yield {"type": "queued", "question": question}
-    lock = service.lock_for(user_id)
-    acquired = False
-    try:
-        await _acquire(lock, request)
-        acquired = True
-        yield {
-            "type": "start",
-            "question": question,
-            "model": service.model,
-            "styleName": context.style_name,
-        }
-        sources = search(context, question, context.top_k)
-        yield {
-            "type": "knowledge",
-            "enabled": context.knowledge_enabled,
-            "strict": context.knowledge_strict,
-            "sources": sources,
-        }
-        messages = build_messages(context, question, sources)
-        stream = service.iter_deltas(messages)
-        try:
-            async for delta in stream:
-                yield {"type": "delta", "delta": delta}
-        except UpstreamError as error:
-            yield {"type": "error", "code": error.code, "message": error.message}
-            return
-        finally:
-            # Close the upstream httpx stream synchronously on disconnect/cancel
-            # instead of leaving it to the async-generator finaliser.
-            await stream.aclose()
-        yield {"type": "done"}
-    finally:
-        if acquired:
-            lock.release()

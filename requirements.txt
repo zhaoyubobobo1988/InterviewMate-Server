@@ -9,3 +9,4 @@ python-multipart==0.0.20
 soundfile==0.13.1
 httpx==0.28.1
 numpy==2.2.6
+-r requirements-live.txt

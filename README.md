@@ -19,7 +19,7 @@ mkdir -p users
 test -f users/registry.json || printf '{"users": []}\n' > users/registry.json
 sh download.sh
 sh build.sh
-docker compose run --rm --no-deps asr python -m unittest -v test_app test_scheduler test_users test_answers
+docker compose run --rm --no-deps asr python -m unittest -v test_app test_scheduler test_users test_answers test_answer_worker
 docker compose up -d
 docker compose ps
 docker compose logs --tail 60 asr
@@ -79,13 +79,21 @@ registry.json 只保存摘要与启用状态；通过临时文件原子替换，
 桌面客户端配置服务地址和密钥后，在客户端仓库运行 `node scripts/verify-asr-client.cjs`，用两条合成音频验证鉴权和实际转写。
 ## 服务端回答
 
-当前版本支持识别后直接调用 DeepSeek，以及手动文字提问的 SSE 回答。部署时在私有 `.env` 填写 `AI_API_KEY`、`AI_API_BASE_URL`、`AI_MODEL`；留空密钥可继续仅使用ASR。客户端使用个人服务密钥，供应商密钥留在服务器。
+普通录音和实时音频由 ASR 返回最终转写，客户端随后向 Answer 服务发起 SSE 请求。部署时在私有 .env 填写 AI_API_KEY、AI_API_BASE_URL、AI_MODEL。留空供应商密钥时仍可调用 ASR。两条通道均使用用户自己的服务密钥。
 
-服务端回答使用 `/v1/answer-context`、`/v1/answers`、`/v1/audio/answers`。单个 Uvicorn worker 按鉴权身份隔离上下文和回答锁。 [接口协议与验收记录](docs/server-answers.md)
+容器通过 `python serve.py` 启动 Nginx、ASR API 和 Answer API。两个 API 进程各自监听容器回环地址。Answer 进程持有 DeepSeek 凭据，经 Nginx 向客户端发送 SSE。三个进程共用容器的 CPU 配额。
+
+Nginx 统一接入。ASR 进程提供 POST /v1/audio/transcriptions 和 WS /v1/audio/live，其内部只初始化一次 vLLM。实时上传每帧 100 ms，提交后返回一次最终转写。录音请求接受 question_id，响应同时携带 question_id 和 ASR request_id。
+
+Answer 进程提供 POST /v1/answer-context 和 POST /v1/answers/stream，保留 /v1/answers 作为文字提问入口。每条 SSE 带 question_id、answer_request_id 和提交的 ASR request_id。回答保持 queued → start → knowledge → delta → done 或 error 的顺序。旧版合并录音问答接口需要随客户端同步升级。
+
+默认允许 200 道回答执行和 300 道等待。队满时返回 HTTP 503 和 answer_overloaded，已入队请求达到 30 秒截止时间时通过 SSE 返回 answer_queue_timeout。Answer 上游 HTTPX 连接上限为 200。执行名额与排队上限由单个 Answer 进程统一管理。容器内仍使用总计 8 CPU 的共享预算。
+
+上下文按用户与 contextId 持久化至 /data/answer-context.sqlite3。Compose 的 answer-contexts 卷应在备份和重启时保留，每次更新会生成独立版本。目前旧版本需要随数据卷按部署方的保留策略管理。
 
 ## vLLM 连续批处理
 
-默认启动使用 Transformers。叠加 `compose.vllm.yaml` 可选用 vLLM 0.14.0。该版本与 qwen-asr 0.0.6 配套，镜像沿用本地权重，包含 Triton 初始化所需的编译器。两个后端都使用现有的转写、语音回答和个人热词接口。
+默认启动使用 Transformers。叠加 `compose.vllm.yaml` 可选用 vLLM 0.14.0。该版本与 qwen-asr 0.0.6 配套，镜像沿用本地权重，包含 Triton 初始化所需的编译器。两个后端均支持音频转写和个人热词。
 
 请求按用户轮转进入队列。vLLM 后端有空位时立即提交音频，每条识别完成后单独返回并释放位置。`ASR_VLLM_MAX_SEQS` 默认 32，同时限制应用放行的请求数和引擎序列数。`ASR_BATCH_AUDIO_SECONDS` 和 `ASR_BATCH_WAIT_MS` 用于 Transformers 固定批次。vLLM 依据引擎的计算和缓存预算安排音频。
 
