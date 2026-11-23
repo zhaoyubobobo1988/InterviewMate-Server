@@ -2,16 +2,53 @@
 
 import asyncio
 from collections import Counter, OrderedDict, deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import logging
 import os
+import re
 import time
+from types import SimpleNamespace
+import unicodedata
 import uuid
 
 from fastapi import HTTPException
 from starlette.concurrency import run_in_threadpool
 
 logger = logging.getLogger("qwen_asr_service")
+
+
+_HOTWORD_PREFIX = "the following words may appear in the audio:"
+_LIST_SEPARATOR = re.compile(r"[,，、;；]")
+_LIST_SPACING = re.compile(r"[\s,，、;；]+")
+
+
+def _hotword_list_key(text):
+    text = unicodedata.normalize("NFKC", text).casefold().strip()
+    return _LIST_SPACING.sub("", text.removeprefix(_HOTWORD_PREFIX)).rstrip(".。!?！？")
+
+
+def _echoes_hotwords(text, context):
+    if not text:
+        return False
+    lists = [
+        line.split(":", 1)[1]
+        for line in context.splitlines()
+        if line.casefold().startswith(_HOTWORD_PREFIX)
+    ]
+    if len(lists) > 1:
+        lists.append(",".join(lists))
+    key = _hotword_list_key(text)
+    return any(
+        len([word for word in _LIST_SEPARATOR.split(words) if word.strip()]) >= 3
+        and key == _hotword_list_key(words)
+        for words in lists
+    )
+
+
+def _clean_result(result, hinted_context):
+    if _echoes_hotwords(result.text, hinted_context):
+        return SimpleNamespace(text="", language=result.language)
+    return result
 
 
 @dataclass(frozen=True)
@@ -172,6 +209,24 @@ class Scheduler:
         results = self.infer(batch)
         if len(results) != len(batch):
             raise RuntimeError("Model result count does not match batch size")
+        echoes = [
+            index for index, (job, result) in enumerate(zip(batch, results))
+            if not job.future.done() and _echoes_hotwords(result.text, job.context)
+        ]
+        if echoes:
+            logger.info("Retrying %d ASR hotword echoes without hints", len(echoes))
+            results = list(results)
+            try:
+                retried = self.infer([replace(batch[index], context="") for index in echoes])
+                if len(retried) != len(echoes):
+                    raise RuntimeError("ASR retry result count does not match batch size")
+            except Exception:
+                logger.exception("ASR hotword retry failed")
+                for index in echoes:
+                    results[index] = SimpleNamespace(text="", language=results[index].language)
+            else:
+                for index, result in zip(echoes, retried):
+                    results[index] = _clean_result(result, batch[index].context)
         return results, (time.perf_counter() - started) * 1000
 
     async def _run(self):
@@ -249,6 +304,10 @@ class ContinuousScheduler(Scheduler):
         started = time.perf_counter()
         try:
             result = await self.infer(job.samples, job.context, job.request_id)
+            if not job.future.done() and _echoes_hotwords(result.text, job.context):
+                logger.info("Retrying ASR request %s without hotword hints", job.request_id)
+                result = await self.infer(job.samples, "", job.request_id + "-plain")
+                result = _clean_result(result, job.context)
         except Exception:
             logger.exception("ASR inference failed for request=%s", job.request_id)
             self._fail(job)
