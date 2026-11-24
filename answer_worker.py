@@ -5,19 +5,23 @@ import json
 import logging
 import os
 from collections import deque
-from contextlib import aclosing, asynccontextmanager
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
+from time import perf_counter
 from typing import Annotated, AsyncIterator
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import anyio
 import httpx
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
 from answers import AnswerContext, AnswerContextRequest, AnswerRequest, AnswerService, ContextStore, UpstreamError, build_messages, search
 from api_common import ClientGone, MAX_UPLOAD_BYTES, MODEL_ID, authenticate, configure_auth, while_connected
+from rag.models import DocumentKind
+from rag_gateway import RagGateway, RagOverloaded
 
 logger = logging.getLogger("uvicorn.error")
 BATCH_SECONDS = 0.03
@@ -124,7 +128,7 @@ class AnswerCapacity:
             self.active -= 1
 
 
-async def answer_events(service, context, question, ticket, deadline):
+async def answer_events(service, context, question, ticket, deadline, knowledge=None, trace_timings=False):
     yield {"type": "queued", "question": question}
     try:
         await asyncio.wait_for(asyncio.shield(ticket), timeout=deadline - asyncio.get_running_loop().time())
@@ -132,14 +136,21 @@ async def answer_events(service, context, question, ticket, deadline):
         yield {"type": "error", "code": "answer_queue_timeout", "message": "等待回答超时，请稍后提交"}
         return
     yield {"type": "start", "question": question, "model": service.model, "styleName": context.style_name}
-    sources = await run_in_threadpool(search, context, question, context.top_k)
-    yield {"type": "knowledge", "enabled": context.knowledge_enabled,
-           "strict": context.knowledge_strict, "sources": sources}
+    if knowledge is None:
+        sources = await run_in_threadpool(search, context, question, context.top_k)
+        knowledge = {"enabled": context.knowledge_enabled, "strict": context.knowledge_strict, "sources": sources}
+    yield {"type": "knowledge", **knowledge}
+    sources = knowledge["sources"]
     upstream = service.iter_deltas(build_messages(context, question, sources))
     batches = coalesce(upstream)
+    upstream_started = perf_counter()
     try:
         async for delta in batches:
-            yield {"type": "delta", "delta": delta}
+            event = {"type": "delta", "delta": delta}
+            if trace_timings and delta.strip():
+                event["upstreamFirstMs"] = (perf_counter() - upstream_started) * 1000
+                trace_timings = False
+            yield event
     except UpstreamError as error:
         yield {"type": "error", "code": error.code, "message": error.message}
         return
@@ -152,6 +163,46 @@ async def answer_events(service, context, question, ticket, deadline):
     yield {"type": "done"}
 
 
+async def rag_answer_events(service, context, question, gateway, request_id, capacity, trace_timings=False):
+    yield {"type": "queued", "question": question, "stage": "rag"}
+    sources, reason, timings = [], "index_unavailable", {}
+    if gateway is not None and context.user_id != "legacy":
+        retrieving = asyncio.create_task(gateway.retrieve(context.user_id, question, request_id))
+        try:
+            while not (await asyncio.wait((retrieving,), timeout=10))[0]:
+                yield None  # Keep the transport alive while the central queue waits.
+            sources, reason, timings = retrieving.result()
+        except RagOverloaded:
+            yield {"type": "error", "code": "rag_queue_full", "message": "实时知识库队列已满，请稍后提交"}
+            return
+        finally:
+            retrieving.cancel()
+            with anyio.CancelScope(shield=True):
+                await asyncio.gather(retrieving, return_exceptions=True)
+
+    prompt = context.system_prompt
+    if sources:
+        prompt += (
+            "\n\n【服务端资料】仅可根据标为 experience 的实际证据讲述本人项目。"
+            "reference 是技术参考资料，禁止当作本人参与的经历。引用时使用对应的资料编号。"
+        )
+    context = replace(context, system_prompt=prompt, knowledge_enabled=bool(sources), knowledge_strict=False)
+    knowledge = {"enabled": True, "strict": False, "sources": sources, "mode": "server",
+                 "reason": reason, "timingsMs": timings}
+    try:
+        ticket = capacity.reserve()
+    except HTTPException as error:
+        yield {"type": "error", **error.detail}
+        return
+    deadline = asyncio.get_running_loop().time() + capacity.wait_seconds
+    try:
+        async with aclosing(answer_events(service, context, question, ticket, deadline, knowledge, trace_timings)) as events:
+            async for event in events:
+                yield event
+    finally:
+        capacity.release(ticket)
+
+
 class AnswerResponse(StreamingResponse):
     def __init__(self, events, ids, capacity=None, ticket=None):
         self.capacity = capacity
@@ -160,7 +211,10 @@ class AnswerResponse(StreamingResponse):
 
         async def body():
             async for event in events:
-                yield "data: " + json.dumps({**event, **ids}, ensure_ascii=False, separators=(",", ":")) + "\n\n"
+                if event is None:
+                    yield ": keep-alive\n\n"
+                else:
+                    yield "data: " + json.dumps({**event, **ids}, ensure_ascii=False, separators=(",", ":")) + "\n\n"
 
         super().__init__(body(), media_type="text/event-stream",
                          headers={**SSE_HEADERS, "X-Request-ID": ids["answer_request_id"]})
@@ -190,10 +244,21 @@ async def lifespan(application):
         os.environ.get("ANSWER_CONTEXT_DB", "data/answer-context.sqlite3")
     ))
     application.state.answers = AnswerService.from_env()
-    async with httpx.AsyncClient(base_url="http://127.0.0.1:8001",
-                                timeout=httpx.Timeout(300.0, connect=3.0),
-                                trust_env=False) as asr_client:
-        application.state.asr_client = asr_client
+    async with AsyncExitStack() as stack:
+        application.state.asr_client = await stack.enter_async_context(httpx.AsyncClient(
+            base_url="http://127.0.0.1:8001", timeout=httpx.Timeout(300.0, connect=3.0), trust_env=False,
+        ))
+        application.state.rag = None
+        rag_url = os.environ.get("RAG_INTERNAL_URL")
+        if rag_url:
+            token = os.environ["RAG_INTERNAL_TOKEN"]
+            if not token:
+                raise ValueError("RAG_INTERNAL_TOKEN must not be empty")
+            client = await stack.enter_async_context(httpx.AsyncClient(
+                base_url=rag_url, timeout=httpx.Timeout(30, connect=3, read=None, pool=5),
+                limits=httpx.Limits(max_connections=512, max_keepalive_connections=16), trust_env=False,
+            ))
+            application.state.rag = RagGateway(client, token)
         await application.state.answers.start()
         try:
             yield
@@ -242,11 +307,61 @@ async def answer_context(payload: AnswerContextRequest, user_id: Annotated[str, 
     return await run_in_threadpool(save)
 
 
+def require_rag_gateway(user_id):
+    if user_id == "legacy":
+        raise HTTPException(403, {"code": "personal_key_required", "message": "个人知识库需要独立访问密钥"})
+    if app.state.rag is None:
+        raise HTTPException(503, {"code": "rag_unavailable", "message": "服务端知识库暂未启用"})
+    return app.state.rag
+
+
+async def forward_documents(gateway, user_id, method, **kwargs):
+    try:
+        status, body = await gateway.documents(user_id, method, timeout=35, **kwargs)
+    except (httpx.HTTPError, ValueError) as error:
+        raise HTTPException(503, {"code": "rag_unavailable", "message": "服务端知识库暂不可用"}) from error
+    return JSONResponse(body, status_code=status)
+
+
+@app.get("/v1/knowledge/documents")
+async def list_knowledge_documents(user_id: Annotated[str, Depends(authenticate)]):
+    return await forward_documents(require_rag_gateway(user_id), user_id, "GET")
+
+
+@app.post("/v1/knowledge/documents")
+async def upload_knowledge_document(
+    user_id: Annotated[str, Depends(authenticate)],
+    file: Annotated[UploadFile, File()],
+    kind: Annotated[DocumentKind, Form()] = "reference",
+    document_id: Annotated[UUID | None, Form()] = None,
+):
+    try:
+        gateway = require_rag_gateway(user_id)
+        data = await file.read(MAX_UPLOAD_BYTES + 1)
+        if not 0 < len(data) <= MAX_UPLOAD_BYTES:
+            raise HTTPException(413, {"code": "invalid_document_size", "message": "文件须非空且不超过 15 MiB"})
+    finally:
+        await file.close()
+    metadata = {"kind": kind}
+    if document_id is not None:
+        metadata["document_id"] = str(document_id)
+    return await forward_documents(gateway, user_id, "POST", data=metadata,
+                                   files={"file": (file.filename or "", data, file.content_type)})
+
+
 @app.post("/v1/answers")
 @app.post("/v1/answers/stream")
 async def answers(payload: AnswerRequest, user_id: Annotated[str, Depends(authenticate)]):
     service = require_answer_service()
     capacity = app.state.capacity
+    if payload.knowledge_mode == "server":
+        context = await require_context(user_id, payload.contextId)
+        ids = {"question_id": payload.question_id or uuid4().hex, "answer_request_id": uuid4().hex}
+        if payload.request_id is not None:
+            ids["request_id"] = payload.request_id
+        events = rag_answer_events(service, context, payload.question, app.state.rag,
+                                   ids["answer_request_id"], capacity, payload.trace_timings)
+        return AnswerResponse(events, ids)
     ticket = capacity.reserve()
     deadline = asyncio.get_running_loop().time() + capacity.wait_seconds
     try:
@@ -254,7 +369,8 @@ async def answers(payload: AnswerRequest, user_id: Annotated[str, Depends(authen
         ids = {"question_id": payload.question_id or uuid4().hex, "answer_request_id": uuid4().hex}
         if payload.request_id is not None:
             ids["request_id"] = payload.request_id
-        return AnswerResponse(answer_events(service, context, payload.question, ticket, deadline),
+        return AnswerResponse(answer_events(service, context, payload.question, ticket, deadline,
+                                            trace_timings=payload.trace_timings),
                               ids, capacity, ticket)
     except BaseException:
         capacity.release(ticket)

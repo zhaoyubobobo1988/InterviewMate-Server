@@ -17,7 +17,7 @@ from collections import Counter
 from contextlib import closing
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, AsyncIterator, Optional, Sequence
+from typing import Any, AsyncIterator, Literal, Optional, Sequence
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
@@ -154,6 +154,8 @@ class AnswerRequest(BaseModel):
     contextId: str = Field(min_length=1, max_length=128)
     question_id: TraceId | None = None
     request_id: TraceId | None = None
+    knowledge_mode: Literal["local", "server"] = "local"
+    trace_timings: bool = False
 
 
 # --------------------------------------------------------------------------- #

@@ -11,6 +11,8 @@ RUN pip install --index-url https://pypi.tuna.tsinghua.edu.cn/simple -r /app/req
 # root-owned 0600 files that the service cannot read.
 COPY --chown=1004:1004 answers.py answer_worker.py serve.py app.py api_common.py nginx.conf scheduler.py users.py vllm_backend.py test_app.py test_scheduler.py test_users.py test_answers.py test_answer_worker.py /app/
 RUN if ! command -v nginx >/dev/null; then apt-get update && apt-get install -y --no-install-recommends nginx && rm -rf /var/lib/apt/lists/*; fi
+COPY --chown=1004:1004 rag_gateway.py /app/
+COPY --chown=1004:1004 rag/ /app/rag/
 RUN chmod 0644 /app/*.py /app/nginx.conf && install -d -m 0700 -o 1004 -g 1004 /data
 
 USER 1004:1004

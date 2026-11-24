@@ -1,0 +1,23 @@
+# Linux staging. All RAG endpoints are bound to loopback.
+services:
+  rag:
+    build:
+      context: .
+      dockerfile: Dockerfile.rag
+      target: rag-api
+    image: interviewmate-rag:v1
+    env_file: ${IM_RAG_ENV_FILE:?set IM_RAG_ENV_FILE to the isolated secret env file}
+    network_mode: host
+    cpus: 2
+    mem_limit: 2g
+  document-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.rag
+      target: document-worker
+    image: interviewmate-rag-document-worker:v1
+    env_file: ${IM_RAG_ENV_FILE:?set IM_RAG_ENV_FILE to the isolated secret env file}
+    network_mode: host
+    depends_on: [rag]
+    cpus: 10
+    mem_limit: 1g

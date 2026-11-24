@@ -13,6 +13,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --chown=1004:1004 app.py answers.py answer_worker.py serve.py api_common.py nginx.conf scheduler.py users.py vllm_backend.py bench_vllm.py test_app.py test_scheduler.py test_users.py test_answers.py test_answer_worker.py /app/
+COPY --chown=1004:1004 rag_gateway.py /app/
+COPY --chown=1004:1004 rag/ /app/rag/
 RUN if ! command -v nginx >/dev/null; then apt-get update && apt-get install -y --no-install-recommends nginx && rm -rf /var/lib/apt/lists/*; fi
 RUN chmod 0644 /app/*.py /app/nginx.conf && install -d -m 0700 -o 1004 -g 1004 /data
 # The numeric container UID has no passwd entry for getpass.getuser().

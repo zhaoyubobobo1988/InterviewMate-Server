@@ -1,0 +1,191 @@
+"""Private RAG API: one scheduler shared by all Answer workers."""
+
+import hmac
+import logging
+import os
+from contextlib import asynccontextmanager
+from pathlib import PurePosixPath
+from time import perf_counter
+from typing import Annotated
+from uuid import UUID, uuid4
+
+import httpx
+from botocore.exceptions import BotoCoreError, ClientError
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
+from psycopg import Error as DatabaseError
+from psycopg_pool import PoolTimeout
+
+from api_common import ClientGone, while_connected
+
+from .models import DocumentBatch, DocumentKind, ModelUnavailable, PoolingModels, RagQuery
+from .scheduler import QueueFull, RagScheduler
+from .storage import DocumentConflict, DocumentMissing, KnowledgeStore, MAX_FILE_BYTES, ObjectStore
+
+logger = logging.getLogger(__name__)
+CONTENT_TYPES = {
+    "pdf": "application/pdf",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "md": "text/markdown",
+}
+
+
+async def authorize(request: Request, authorization: Annotated[str, Header()] = ""):
+    if not hmac.compare_digest(authorization.encode(), request.app.state.authorization):
+        raise HTTPException(401, "Invalid internal RAG credential")
+
+
+async def tenant(user: Annotated[str, Header(
+    alias="X-InterviewMate-User", pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+)]):
+    if user == "legacy":
+        raise HTTPException(403, {"code": "personal_key_required", "message": "个人知识库需要独立访问密钥"})
+    return user
+
+
+InternalTenant = Annotated[str, Depends(tenant)]
+
+
+class RagRuntime:
+    def __init__(self, store, models, scheduler, min_score: float):
+        if not 0 < min_score <= 1:
+            raise ValueError("RAG_MIN_SCORE must be in (0, 1]")
+        self.store = store
+        self.models = models
+        self.scheduler = scheduler
+        self.min_score = min_score
+
+    async def retrieve(self, user, query):
+        started = perf_counter()
+        timings = {}
+        sources = []
+        before = perf_counter()
+        ready = await self.store.has_ready(user)
+        timings["check_ready"] = (perf_counter() - before) * 1000
+        if ready:
+            async with self.scheduler.retrieve() as wait:
+                timings["rag_queue"] = wait
+                async with self.scheduler.embed(realtime=True) as wait:
+                    timings["embedding_queue"] = wait
+                    before = perf_counter()
+                    embedding = (await self.models.embed([query.question], query=True))[0]
+                    timings["embedding_request"] = (perf_counter() - before) * 1000
+                before = perf_counter()
+                rows = await self.store.nearest(user, embedding)
+                timings["pgvector"] = (perf_counter() - before) * 1000
+                if rows:
+                    async with self.scheduler.rerank() as wait:
+                        timings["reranker_queue"] = wait
+                        before = perf_counter()
+                        sources = await self.models.rerank(query.question, rows, self.min_score)
+                        timings["reranker_request"] = (perf_counter() - before) * 1000
+        timings["total"] = (perf_counter() - started) * 1000
+        return {
+            "request_id": query.request_id, "sources": sources, "timings_ms": timings,
+            "reason": "grounded" if sources else "no_evidence" if ready else "index_unavailable",
+        }
+
+    async def embed_documents(self, texts):
+        async with self.scheduler.embed(realtime=False):
+            return {"embeddings": await self.models.embed(texts), "model_version": self.store.model_version}
+
+
+@asynccontextmanager
+async def lifespan(application: FastAPI):
+    token = os.environ["RAG_INTERNAL_TOKEN"]
+    if not token:
+        raise ValueError("RAG_INTERNAL_TOKEN must not be empty")
+    application.state.authorization = f"Bearer {token}".encode()
+    store = KnowledgeStore.from_env()
+    application.state.objects = ObjectStore()
+    scheduler = RagScheduler(
+        capacity=int(os.environ.get("RAG_REALTIME_CAPACITY", "1600")),
+        pipelines=int(os.environ.get("RAG_PIPELINES", "32")),
+        embedding=int(os.environ.get("RAG_EMBEDDING_CONCURRENCY", "8")),
+        reranking=int(os.environ.get("RAG_RERANK_CONCURRENCY", "8")),
+    )
+    async with store.pool, httpx.AsyncClient(
+        timeout=httpx.Timeout(90, connect=3), trust_env=False,
+    ) as clients:
+        await store.pool.wait()
+        models = PoolingModels(clients, os.environ["RAG_EMBEDDING_URL"], os.environ["RAG_RERANKER_URL"])
+        application.state.rag = RagRuntime(store, models, scheduler, float(os.environ.get("RAG_MIN_SCORE", "0.6")))
+        yield
+
+
+app = FastAPI(title="InterviewMate RAG", lifespan=lifespan, dependencies=[Depends(authorize)])
+
+
+@app.get("/internal/health")
+async def health(request: Request):
+    return {"ready": True, "scheduler": request.app.state.rag.scheduler.stats()}
+
+
+@app.get("/internal/knowledge/documents")
+async def list_documents(request: Request, user: InternalTenant):
+    return {"documents": await request.app.state.rag.store.documents(user)}
+
+
+@app.post("/internal/knowledge/documents", status_code=202)
+async def upload_document(
+    request: Request, user: InternalTenant, file: Annotated[UploadFile, File()],
+    kind: Annotated[DocumentKind, Form()] = "reference",
+    document_id: Annotated[UUID | None, Form()] = None,
+):
+    filename = PurePosixPath((file.filename or "").replace("\\", "/")).name
+    file_type = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+    try:
+        if not filename or len(filename) > 255 or "\x00" in filename or file_type not in CONTENT_TYPES:
+            raise HTTPException(400, {"code": "invalid_document_type", "message": "仅支持 PDF、DOCX 和 Markdown 文件"})
+        data = await file.read(MAX_FILE_BYTES + 1)
+        if not 0 < len(data) <= MAX_FILE_BYTES:
+            raise HTTPException(413, {"code": "invalid_document_size", "message": "文件须非空且不超过 15 MiB"})
+    finally:
+        await file.close()
+    replacing = document_id is not None
+    document_id = document_id or uuid4()
+    revision_id = uuid4()
+    key = f"interviewmate-rag/{user}/{document_id}/{revision_id}.{file_type}"
+    objects = request.app.state.objects
+    try:
+        await objects.put(key, data, CONTENT_TYPES[file_type])
+        try:
+            return await request.app.state.rag.store.register(
+                user, filename, kind, file_type, key, document_id, revision_id, replacing,
+            )
+        except (DocumentMissing, DocumentConflict, QueueFull) as error:
+            try:
+                await objects.delete(key)
+            except (BotoCoreError, ClientError):
+                logger.warning("Could not clean up refused upload %s", revision_id)
+            if isinstance(error, DocumentMissing):
+                raise HTTPException(404, {"code": "document_not_found", "message": "找不到该文档"}) from error
+            if isinstance(error, DocumentConflict):
+                raise HTTPException(409, {"code": "document_processing", "message": "文档已有待处理版本"}) from error
+            raise HTTPException(503, {"code": "rag_document_queue_full", "message": "文档队列已满"}) from error
+    except (BotoCoreError, ClientError, DatabaseError, PoolTimeout) as error:
+        logger.warning("Knowledge upload failed for revision %s: %s", revision_id, type(error).__name__)
+        raise HTTPException(503, {"code": "rag_storage_unavailable", "message": "资料存储暂不可用"}) from error
+
+
+async def run_connected(request, operation):
+    try:
+        return await while_connected(operation, request.receive, "http.disconnect")
+    except ClientGone as error:
+        raise HTTPException(499, "Client disconnected") from error
+    except QueueFull as error:
+        raise HTTPException(503, {"code": "rag_queue_full", "message": "实时知识库队列已满"},
+                            headers={"Retry-After": "1"}) from error
+    except ModelUnavailable as error:
+        raise HTTPException(503, {"code": "rag_model_unavailable", "message": "检索模型暂不可用"}) from error
+    except (DatabaseError, PoolTimeout) as error:
+        raise HTTPException(503, {"code": "rag_storage_unavailable", "message": "检索存储暂不可用"}) from error
+
+
+@app.post("/internal/retrieve")
+async def retrieve(request: Request, query: RagQuery, user: InternalTenant):
+    return await run_connected(request, request.app.state.rag.retrieve(user, query))
+
+
+@app.post("/internal/embed-documents")
+async def embed_documents(request: Request, batch: DocumentBatch):
+    return await run_connected(request, request.app.state.rag.embed_documents(batch.texts))

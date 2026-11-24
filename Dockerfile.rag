@@ -1,0 +1,19 @@
+FROM python:3.11-slim AS rag-base
+WORKDIR /app
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+COPY requirements-rag.txt ./
+RUN pip install --no-cache-dir -r requirements-rag.txt
+COPY api_common.py users.py ./
+COPY rag/ ./rag/
+
+FROM rag-base AS document-worker
+COPY requirements-mineru.txt ./
+RUN python -m venv /opt/mineru \
+    && /opt/mineru/bin/pip install --no-cache-dir -r requirements-mineru.txt
+ENV RAG_MINERU_PYTHON=/opt/mineru/bin/python
+USER 1004:1004
+CMD ["python", "-m", "rag.worker"]
+
+FROM rag-base AS rag-api
+USER 1004:1004
+CMD ["uvicorn", "rag.service:app", "--host", "127.0.0.1", "--port", "19122", "--workers", "1", "--no-access-log"]
