@@ -17,9 +17,10 @@ from psycopg_pool import PoolTimeout
 
 from api_common import ClientGone, while_connected
 
-from .models import DocumentBatch, DocumentKind, ModelUnavailable, PoolingModels, RagQuery
+from .models import DocumentBatch, DocumentKind, ModelUnavailable, PoolingModels, RagQuery, TOP_CANDIDATES
 from .scheduler import QueueFull, RagScheduler
 from .storage import DocumentConflict, DocumentMissing, KnowledgeStore, MAX_FILE_BYTES, ObjectStore
+from . import lexical
 
 logger = logging.getLogger(__name__)
 CONTENT_TYPES = {
@@ -46,13 +47,14 @@ InternalTenant = Annotated[str, Depends(tenant)]
 
 
 class RagRuntime:
-    def __init__(self, store, models, scheduler, min_score: float):
+    def __init__(self, store, models, scheduler, min_score: float, hybrid: bool = False):
         if not 0 < min_score <= 1:
             raise ValueError("RAG_MIN_SCORE must be in (0, 1]")
         self.store = store
         self.models = models
         self.scheduler = scheduler
         self.min_score = min_score
+        self.hybrid = hybrid
 
     async def retrieve(self, user, query):
         started = perf_counter()
@@ -72,6 +74,13 @@ class RagRuntime:
                 before = perf_counter()
                 rows = await self.store.nearest(user, embedding)
                 timings["pgvector"] = (perf_counter() - before) * 1000
+                if self.hybrid:
+                    before = perf_counter()
+                    lexical_rows = await self.store.lexical_candidates(user, query.question)
+                    timings["lexical"] = (perf_counter() - before) * 1000
+                    before = perf_counter()
+                    rows = lexical.rrf_fuse([rows, lexical_rows], TOP_CANDIDATES)
+                    timings["fusion"] = (perf_counter() - before) * 1000
                 if rows:
                     async with self.scheduler.rerank() as wait:
                         timings["reranker_queue"] = wait
@@ -81,6 +90,7 @@ class RagRuntime:
         timings["total"] = (perf_counter() - started) * 1000
         return {
             "request_id": query.request_id, "sources": sources, "timings_ms": timings,
+            "mode": "hybrid" if self.hybrid else "vector",
             "reason": "grounded" if sources else "no_evidence" if ready else "index_unavailable",
         }
 
@@ -108,7 +118,10 @@ async def lifespan(application: FastAPI):
     ) as clients:
         await store.pool.wait()
         models = PoolingModels(clients, os.environ["RAG_EMBEDDING_URL"], os.environ["RAG_RERANKER_URL"])
-        application.state.rag = RagRuntime(store, models, scheduler, float(os.environ.get("RAG_MIN_SCORE", "0.6")))
+        hybrid = os.environ.get("RAG_HYBRID", "0") == "1"
+        application.state.rag = RagRuntime(store, models, scheduler, float(os.environ.get("RAG_MIN_SCORE", "0.6")),
+                                           hybrid=hybrid)
+        logger.info("RAG retrieval mode: %s", "hybrid" if hybrid else "vector")
         yield
 
 

@@ -11,11 +11,22 @@ from botocore.config import Config
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
+from . import lexical
 from .models import TOP_CANDIDATES
 from .scheduler import QueueFull
 
 SCHEMA = "interviewmate_rag"
 NEAREST = Path(__file__).with_name("retrieve.sql").read_text(encoding="utf-8")
+LEXICAL_FROM = """
+FROM interviewmate_rag.knowledge_chunks c
+JOIN interviewmate_rag.knowledge_documents d
+  ON (d.user_id, d.document_id, d.active_revision_id) = (c.user_id, c.document_id, c.revision_id)
+JOIN interviewmate_rag.knowledge_revisions r
+  ON (r.user_id, r.document_id, r.revision_id) = (c.user_id, c.document_id, c.revision_id)
+WHERE c.user_id = %s
+  AND r.index_status = 'ready'
+  AND c.embedding_model_version = %s
+"""
 MAX_FILE_BYTES = 15 * 1024 * 1024
 MAX_ATTEMPTS = 3
 LEASE_SECONDS = 180
@@ -79,6 +90,49 @@ class KnowledgeStore:
             return await (await conn.execute(
                 NEAREST, (user_id, self.model_version, json.dumps(embedding, separators=(",", ":")), TOP_CANDIDATES)
             )).fetchall()
+
+    async def lexical_candidates(self, user_id, question, limit=lexical.LEXICAL_LIMIT):
+        tokens = list(dict.fromkeys(lexical.tokenize(question)))[:lexical.MAX_QUERY_TOKENS]
+        if not tokens:
+            return []
+        async with self.pool.connection() as conn:
+            stats = (await (await conn.execute(
+                "SELECT count(*) AS total, coalesce(avg(c.token_length), 0) AS average "
+                + LEXICAL_FROM + " AND c.term_counts IS NOT NULL",
+                (user_id, self.model_version),
+            )).fetchone())
+            total = stats["total"]
+            if not total:
+                return []
+            frequency_rows = (await (await conn.execute(
+                "SELECT term, count(*) AS df FROM ("
+                "  SELECT jsonb_object_keys(c.term_counts) AS term "
+                + LEXICAL_FROM + " AND c.term_counts IS NOT NULL"
+                + ") terms WHERE term = ANY(%s) GROUP BY term",
+                (user_id, self.model_version, tokens),
+            )).fetchall())
+            frequency = {row["term"]: row["df"] for row in frequency_rows}
+            rows = (await (await conn.execute(
+                "SELECT c.document_id, c.revision_id, c.chunk_id, c.section_title, c.content, "
+                "c.chunk_index, r.kind, r.filename, c.term_counts, c.token_length "
+                + LEXICAL_FROM + " AND c.term_counts ?| %s LIMIT %s",
+                (user_id, self.model_version, tokens, lexical.LEXICAL_SCAN),
+            )).fetchall())
+        scored = []
+        for row in rows:
+            value = lexical.score(tokens, row["term_counts"] or {}, row["token_length"] or 0,
+                                  float(stats["average"]), frequency, total)
+            if value > 0:
+                scored.append((value, row))
+        scored.sort(key=lambda item: (-item[0], str(item[1]["chunk_id"])))
+        return [{field: row[field] for field in lexical.SOURCE_FIELDS} for _, row in scored[:limit]]
+
+    def _chunk_rows(self, key, chunks, embeddings):
+        for index, ((section, text), vector) in enumerate(zip(chunks, embeddings, strict=True)):
+            term_counts, token_length = lexical.counts(f"{section}\n{text}")
+            yield (*key[:3], uuid4(), section, text,
+                   json.dumps(term_counts, ensure_ascii=False), token_length,
+                   json.dumps(vector, separators=(",", ":")), self.model_version, index)
 
     async def register(self, user_id, filename, kind, file_type, object_key, document_id, revision_id, replace):
         async with self.pool.connection() as conn:
@@ -169,13 +223,9 @@ class KnowledgeStore:
                 await cursor.executemany("""
                     INSERT INTO interviewmate_rag.knowledge_chunks
                         (user_id, document_id, revision_id, chunk_id, section_title, content,
-                         embedding, embedding_model_version, chunk_index)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s::vector, %s, %s)
-                """, (
-                    (*key[:3], uuid4(), section, text, json.dumps(vector, separators=(",", ":")),
-                     self.model_version, index)
-                    for index, ((section, text), vector) in enumerate(zip(chunks, embeddings, strict=True))
-                ))
+                         term_counts, token_length, embedding, embedding_model_version, chunk_index)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s::vector, %s, %s)
+                """, self._chunk_rows(key, chunks, embeddings))
             await conn.execute("""
                 UPDATE interviewmate_rag.knowledge_revisions
                 SET index_status = 'ready', embedding_model_version = %s, chunk_count = %s,
