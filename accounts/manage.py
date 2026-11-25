@@ -22,7 +22,7 @@ def migrate(database_url):
                 applied_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
         """)
-        for version in ("001_accounts", "002_membership", "003_interviews"):
+        for version in ("001_accounts", "002_membership", "003_interviews", "004_campus_login", "005_campus_minute_only"):
             if db.execute("SELECT 1 FROM interviewmate.account_migrations WHERE version = %s", (version,)).fetchone():
                 continue
             migration = Path(__file__).with_name(f"{version}.sql")

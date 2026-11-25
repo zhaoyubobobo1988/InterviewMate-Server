@@ -33,6 +33,15 @@ def digest(credential: str) -> bytes:
     return hashlib.sha256(credential.encode("utf-8")).digest()
 
 
+def validated_device_name(credential, name):
+    if not DEVICE_CREDENTIAL.fullmatch(credential):
+        raise AccountError("invalid_device_credential", 422)
+    name = name.strip()
+    if not 1 <= len(name) <= 128 or "\x00" in name:
+        raise AccountError("invalid_device_name", 422)
+    return name
+
+
 async def session_for(db, token: str, *, lock_user=False):
     if not SESSION_TOKEN.fullmatch(token):
         raise AccountError("invalid_session", 401)
@@ -48,7 +57,7 @@ async def session_for(db, token: str, *, lock_user=False):
         """, (token_hash,))
     session = await fetch_one(db, """
         SELECT s.login_session_id, s.user_id, s.device_binding_id, s.expires_at,
-               u.nickname, u.created_at
+               u.username, u.nickname, u.created_at
         FROM interviewmate.login_sessions s
         JOIN interviewmate.users u USING (user_id)
         JOIN interviewmate.user_devices d USING (user_id, device_binding_id)
@@ -98,15 +107,10 @@ class AccountStore:
 
     async def sign_in_verified(self, *, open_id, nickname, device_credential, device_name, verified_phone=None):
         """Issue a login after the caller has verified WeChat and, for signup, SMS."""
-        device_name = device_name.strip()
-        if not 1 <= len(device_name) <= 128 or "\x00" in device_name:
-            raise AccountError("invalid_device_name", 422)
-        if not DEVICE_CREDENTIAL.fullmatch(device_credential):
-            raise AccountError("invalid_device_credential", 422)
+        device_name = validated_device_name(device_credential, device_name)
         if verified_phone is not None and not PHONE.fullmatch(verified_phone):
             raise AccountError("invalid_phone", 422)
 
-        device_hash = digest(device_credential)
         async with self.pool.connection() as db:
             if verified_phone is not None:
                 await db.execute("""
@@ -128,52 +132,70 @@ class AccountStore:
             if verified_phone is not None and verified_phone != account["phone_e164"]:
                 raise AccountError("wechat_already_bound", 409)
 
-            user_id = account["user_id"]
-            now = await self.now(db)
-            interview = await active_interview(db, user_id)
-            interview = await expire_interview(db, interview, now)
-            if interview is not None and interview["ended_at"] is None:
-                raise AccountError("interview_in_progress", 409)
-            devices = await fetch_all(db, """
-                SELECT device_credential_hash, slot_no
-                FROM interviewmate.user_devices WHERE user_id = %s AND unbound_at IS NULL
-            """, (user_id,))
-            slots = {row["device_credential_hash"]: row["slot_no"] for row in devices}
-            slot = slots.get(device_hash)
-            if slot is None:
-                slot = next((number for number in (1, 2, 3) if number not in slots.values()), None)
-                if slot is None:
-                    raise AccountError("device_limit_reached", 409)
+            return await self._issue_session(db, account, digest(device_credential), device_name)
 
-            binding = await fetch_one(db, """
-                INSERT INTO interviewmate.user_devices AS d
-                    (device_binding_id, user_id, device_credential_hash, device_name, slot_no)
-                VALUES (%s, %s, %s, %s, %s)
-                ON CONFLICT (user_id, device_credential_hash) DO UPDATE SET
-                    device_name = EXCLUDED.device_name,
-                    slot_no = EXCLUDED.slot_no,
-                    bound_at = CASE WHEN d.unbound_at IS NULL THEN d.bound_at ELSE statement_timestamp() END,
-                    last_login_at = statement_timestamp(),
-                    unbound_at = NULL
-                RETURNING device_binding_id
-            """, (uuid4(), user_id, device_hash, device_name, slot))
-            binding_id = binding["device_binding_id"]
-            await revoke_sessions(db, user_id)
-            await db.execute("""
-                INSERT INTO interviewmate.minute_balances (user_id) VALUES (%s)
-                ON CONFLICT (user_id) DO NOTHING
+    async def sign_in_user(self, user_id, *, device_credential, device_name):
+        """Issue a desktop session after Django has authenticated the password."""
+        device_name = validated_device_name(device_credential, device_name)
+        async with self.pool.connection() as db:
+            account = await fetch_one(db, """
+                SELECT user_id, nickname, status
+                FROM interviewmate.users WHERE user_id = %s FOR UPDATE
             """, (user_id,))
-            token = "ims_" + secrets.token_urlsafe(32)
-            issued = await fetch_one(db, """
-                INSERT INTO interviewmate.login_sessions
-                    (login_session_id, user_id, device_binding_id, token_hash, expires_at)
-                VALUES (%s, %s, %s, %s, statement_timestamp() + %s)
-                RETURNING login_session_id, expires_at
-            """, (uuid4(), user_id, binding_id, digest(token), SESSION_LIFETIME))
-            return {
-                **issued, "token": token, "user_id": user_id,
-                "nickname": account["nickname"], "device_binding_id": binding_id,
-            }
+            if account is None or account["status"] != "active":
+                raise AccountError("invalid_credentials", 401)
+            return await self._issue_session(db, account, digest(device_credential), device_name)
+
+    async def _issue_session(self, db, account, device_hash, device_name):
+        user_id = account["user_id"]
+        now = await self.now(db)
+        interview = await active_interview(db, user_id)
+        interview = await expire_interview(db, interview, now)
+        if interview is not None and interview["ended_at"] is None:
+            raise AccountError("interview_in_progress", 409)
+        devices = await fetch_all(db, """
+            SELECT device_credential_hash, slot_no
+            FROM interviewmate.user_devices WHERE user_id = %s AND unbound_at IS NULL
+        """, (user_id,))
+        slots = {row["device_credential_hash"]: row["slot_no"] for row in devices}
+        slot = slots.get(device_hash)
+        if slot is None:
+            slot = next((number for number in (1, 2, 3) if number not in slots.values()), None)
+            if slot is None:
+                raise AccountError("device_limit_reached", 409)
+
+        binding = await fetch_one(db, """
+            INSERT INTO interviewmate.user_devices AS d
+                (device_binding_id, user_id, device_credential_hash, device_name, slot_no)
+            VALUES (%s, %s, %s, %s, %s)
+            ON CONFLICT (user_id, device_credential_hash) DO UPDATE SET
+                device_name = EXCLUDED.device_name,
+                slot_no = EXCLUDED.slot_no,
+                bound_at = CASE WHEN d.unbound_at IS NULL THEN d.bound_at ELSE statement_timestamp() END,
+                last_login_at = statement_timestamp(),
+                unbound_at = NULL
+            RETURNING device_binding_id
+        """, (uuid4(), user_id, device_hash, device_name, slot))
+        binding_id = binding["device_binding_id"]
+        await revoke_sessions(db, user_id)
+        await db.execute("""
+            INSERT INTO interviewmate.minute_balances (user_id) VALUES (%s)
+            ON CONFLICT (user_id) DO NOTHING
+        """, (user_id,))
+        token = "ims_" + secrets.token_urlsafe(32)
+        issued = await fetch_one(db, """
+            INSERT INTO interviewmate.login_sessions
+                (login_session_id, user_id, device_binding_id, token_hash, expires_at)
+            VALUES (%s, %s, %s, %s, statement_timestamp() + %s)
+            RETURNING login_session_id, issued_at, expires_at
+        """, (uuid4(), user_id, binding_id, digest(token), SESSION_LIFETIME))
+        await db.execute("UPDATE interviewmate.users SET last_login = %s WHERE user_id = %s", (
+            issued.pop("issued_at"), user_id,
+        ))
+        return {
+            **issued, "token": token, "user_id": user_id,
+            "nickname": account["nickname"], "device_binding_id": binding_id,
+        }
 
     async def profile(self, token):
         async with self.pool.connection() as db:
@@ -226,32 +248,25 @@ class AccountStore:
             active = await expire_interview(db, active, now)
             if active is not None and active["ended_at"] is None:
                 raise AccountError("interview_in_progress", 409)
-            period = await fetch_one(db, """
-                SELECT period_id FROM interviewmate.unlimited_periods
-                WHERE user_id = %s AND starts_at <= %s AND %s < coalesce(ended_early_at, expires_at)
-            """, (user_id, now, now))
-            budget, deadline = 0, None
-            if period is None:
-                balance = await fetch_one(db, """
-                    SELECT paid_seconds + gift_seconds AS seconds
-                    FROM interviewmate.minute_balances WHERE user_id = %s FOR UPDATE
-                """, (user_id,))
-                budget = balance["seconds"] if balance is not None else 0
-                if budget == 0:
-                    # Preserve any expired scene's settlement when the new one cannot start.
-                    await db.commit()
-                    raise AccountError("balance_exhausted", 409)
-                deadline = now + timedelta(seconds=budget)
+            balance = await fetch_one(db, """
+                SELECT paid_seconds + gift_seconds AS seconds
+                FROM interviewmate.minute_balances WHERE user_id = %s FOR UPDATE
+            """, (user_id,))
+            budget = balance["seconds"] if balance is not None else 0
+            if budget == 0:
+                # Preserve any expired scene's settlement when the new one cannot start.
+                await db.commit()
+                raise AccountError("balance_exhausted", 409)
+            deadline = now + timedelta(seconds=budget)
             interview = await fetch_one(db, """
                 INSERT INTO interviewmate.interview_sessions
                     (interview_session_id, user_id, device_binding_id, login_session_id,
-                     start_request_id, billing_mode, period_id, started_at, last_seen_at,
+                     start_request_id, billing_mode, started_at, last_seen_at,
                      authorized_until, reserved_seconds)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, 'minutes', %s, %s, %s, %s)
                 RETURNING *
             """, (uuid4(), user_id, login["device_binding_id"], login["login_session_id"],
-                  start_request_id, "unlimited" if period else "minutes", period["period_id"] if period else None,
-                  now, now, deadline, budget))
+                  start_request_id, now, now, deadline, budget))
             return interview_view(interview, now)
 
     async def interview(self, token, interview_id, *, heartbeat_seq=None, end=False, require_open=False):
@@ -319,7 +334,7 @@ class AccountStore:
             login = await session_for(db, token)
             return await fetch_all(db, """
                 SELECT entry_id, entry_kind, gift_delta_seconds, paid_delta_seconds,
-                       interview_session_id, charged_through_seconds, created_at
+                       admin_action_id, interview_session_id, charged_through_seconds, created_at
                 FROM interviewmate.minute_ledger WHERE user_id = %s
                 ORDER BY created_at DESC, entry_id DESC LIMIT 50 OFFSET %s
             """, (login["user_id"], offset))
@@ -340,6 +355,68 @@ class AccountStore:
                 ORDER BY u.created_at DESC, u.user_id
                 LIMIT 50 OFFSET %(offset)s
             """, {"user_id": user_id, "phone": phone, "status": status, "offset": offset})
+
+    async def grant_minutes(self, user_id, *, admin_id, request_id, minutes, reason):
+        seconds = minutes * 60
+        actor = str(admin_id)
+        async with self.pool.connection() as db:
+            operator = await fetch_one(db, """
+                SELECT user_id FROM interviewmate.users
+                WHERE user_id = %s AND status = 'active' AND is_staff AND is_superuser
+            """, (admin_id,))
+            if operator is None:
+                raise AccountError("admin_required", 403)
+            account = await fetch_one(db, """
+                SELECT user_id FROM interviewmate.users WHERE user_id = %s FOR UPDATE
+            """, (user_id,))
+            if account is None:
+                raise AccountError("user_not_found", 404)
+            previous = await fetch_one(db, """
+                SELECT actor_identifier, target_user_id, action, reason, after_values
+                FROM interviewmate.admin_audit_log WHERE admin_action_id = %s
+            """, (request_id,))
+            if previous is not None:
+                receipt = previous["after_values"] or {}
+                if (previous["action"], previous["actor_identifier"], previous["target_user_id"], previous["reason"]) != (
+                    "gift_minutes", actor, user_id, reason,
+                ) or receipt.get("gift_delta_seconds") != seconds:
+                    raise AccountError("gift_request_conflict", 409)
+                return receipt
+
+            await db.execute("""
+                INSERT INTO interviewmate.minute_balances (user_id) VALUES (%s) ON CONFLICT DO NOTHING
+            """, (user_id,))
+            balance = await fetch_one(db, """
+                SELECT gift_seconds, paid_seconds FROM interviewmate.minute_balances
+                WHERE user_id = %s FOR UPDATE
+            """, (user_id,))
+            entry_id = uuid4()
+            receipt = {
+                **balance, "gift_seconds": balance["gift_seconds"] + seconds,
+                "gift_delta_seconds": seconds, "request_id": str(request_id), "entry_id": str(entry_id),
+            }
+            try:
+                # A future open must be able to represent the full authorization deadline.
+                (await self.now(db)) + timedelta(seconds=receipt["gift_seconds"] + receipt["paid_seconds"])
+            except OverflowError as error:
+                raise AccountError("minute_balance_too_large", 422) from error
+            audit = await fetch_one(db, """
+                INSERT INTO interviewmate.admin_audit_log
+                    (admin_action_id, actor_identifier, target_user_id, action, reason, before_values, after_values)
+                VALUES (%s, %s, %s, 'gift_minutes', %s, %s, %s)
+                ON CONFLICT (admin_action_id) DO NOTHING RETURNING admin_action_id
+            """, (request_id, actor, user_id, reason, Jsonb(balance), Jsonb(receipt)))
+            if audit is None:
+                raise AccountError("gift_request_conflict", 409)
+            await db.execute("""
+                UPDATE interviewmate.minute_balances SET gift_seconds = %s, updated_at = clock_timestamp()
+                WHERE user_id = %s
+            """, (receipt["gift_seconds"], user_id))
+            await db.execute("""
+                INSERT INTO interviewmate.minute_ledger (entry_id, user_id, entry_kind, gift_delta_seconds, admin_action_id)
+                VALUES (%s, %s, 'gift', %s, %s)
+            """, (entry_id, user_id, seconds, request_id))
+            return receipt
 
     async def set_status(self, user_id, status, *, actor, reason):
         async with self.pool.connection() as db:

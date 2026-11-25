@@ -91,6 +91,10 @@ Answer 进程接受 POST /v1/answer-context、POST /v1/answers 和 POST /v1/answ
 
 上下文按用户与 contextId 持久化至 /data/answer-context.sqlite3。Compose 的 answer-contexts 卷应在备份和重启时保留，每次更新会生成独立版本。目前旧版本需要随数据卷按部署方的保留策略管理。
 
+## 校内版账号和管理员后台
+
+配置 PostgreSQL 后，Django Business API 提供用户名密码注册、登录、场次和扣时。管理员通过 /admin/ 搜索用户、查看设备与流水、赠送分钟和停用账号。部署、初始化和验证步骤见 [校内版账号指南](docs/accounts-v1.md)。
+
 ## vLLM 连续批处理
 
 默认启动使用 Transformers。叠加 `compose.vllm.yaml` 可选用 vLLM 0.14.0。该版本与 qwen-asr 0.0.6 配套，镜像沿用本地权重，包含 Triton 初始化所需的编译器。两个后端均支持音频转写和个人热词。

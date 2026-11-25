@@ -101,6 +101,8 @@ async def authenticate(connection: HTTPConnection) -> str:
         return await account_identity(connection, authorization[7:], require_interview=False)
 
     state = connection.app.state
+    if hasattr(state, "accounts"):
+        raise HTTPException(401, {"code": "invalid_session"})
     digest = hashlib.sha256(authorization[7:].encode()).hexdigest()
     if hmac.compare_digest(digest, hashlib.sha256(state.token.encode()).hexdigest()):
         return "legacy"

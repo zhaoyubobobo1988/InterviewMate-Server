@@ -1,10 +1,16 @@
 import asyncio
 import os
+import re
 import secrets
 from datetime import datetime, timedelta, timezone
-from uuid import uuid4
+from uuid import UUID, uuid4
 
+import django
 import pytest
+from asgiref.sync import sync_to_async
+from django.contrib.auth import get_user_model
+from django.core.management import call_command
+from django.db import connections
 from httpx import ASGITransport, AsyncClient
 
 from accounts.db import fetch_all, fetch_one
@@ -26,9 +32,18 @@ def database_url():
     url = os.environ.get("IM_ACCOUNTS_TEST_DATABASE_URL")
     if not url:
         pytest.skip("IM_ACCOUNTS_TEST_DATABASE_URL must point to a disposable PostgreSQL database")
-    migrate(url)
-    migrate(url)
-    return url
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("IM_ACCOUNTS_DATABASE_URL", url)
+        env.setenv("IM_DJANGO_SECRET_KEY", secrets.token_urlsafe(48))
+        env.setenv("IM_DJANGO_ALLOWED_HOSTS", "test")
+        env.setenv("IM_DJANGO_SECURE_COOKIES", "0")
+        env.setenv("DJANGO_SETTINGS_MODULE", "accounts.settings")
+        migrate(url)
+        migrate(url)
+        django.setup()
+        call_command("migrate", verbosity=0, interactive=False)
+        yield url
+        connections.close_all()
 
 
 @pytest.fixture
@@ -190,7 +205,7 @@ async def fund(store, login, *, gift, paid):
 
 
 @pytest.fixture
-async def interview_api(database_url):
+async def interview_application(database_url):
     now = datetime.now(timezone.utc)
 
     def advance(seconds):
@@ -199,8 +214,14 @@ async def interview_api(database_url):
 
     app = create_app(database_url, clock=lambda: now)
     async with app.router.lifespan_context(app):
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            yield client, advance, app.state.accounts
+        yield app, advance
+
+
+@pytest.fixture
+async def interview_api(interview_application):
+    app, advance = interview_application
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        yield client, advance, app.state.accounts
 
 
 async def start_interview(client, login, start_id=None):
@@ -313,25 +334,212 @@ async def test_blocked_account_does_not_block_other_accounts(store, signup, inte
     assert blocked.result().status_code == 200
 
 
-async def test_unlimited_expiry_applies_at_next_open(store, signup, interview_api):
-    client, advance, _ = interview_api
-    _, login = await signup()
+async def test_campus_migration_removes_unused_membership_tables(store):
+    removed = ["login_attempts", "billing_prices", "payment_orders", "refund_records", "unlimited_periods"]
     async with store.pool.connection() as db:
-        action_id = uuid4()
-        await db.execute("""
-            INSERT INTO interviewmate.admin_audit_log (admin_action_id, actor_identifier, target_user_id, action, reason)
-            VALUES (%s, 'interview-test', %s, 'grant_trial', 'isolated test')
-        """, (action_id, login["user_id"]))
-        await db.execute("""
-            INSERT INTO interviewmate.unlimited_periods
-                (period_id, user_id, period_type, admin_action_id, starts_at, expires_at)
-            VALUES (%s, %s, 'trial', %s, clock_timestamp() - interval '1 hour',
-                    clock_timestamp() + interval '5 seconds')
-        """, (uuid4(), login["user_id"], action_id))
-    scene = (await start_interview(client, login)).json()
-    assert scene["billing_mode"] == "unlimited" and scene["authorized_until"] is None
+        existing = await fetch_all(db, """
+            SELECT table_name FROM information_schema.tables
+            WHERE table_schema = 'interviewmate' AND table_name = ANY(%s)
+        """, (removed,))
+        assert existing == []
+        assert await fetch_one(db, """
+            SELECT version FROM interviewmate.account_migrations WHERE version = '005_campus_minute_only'
+        """) == {"version": "005_campus_minute_only"}
+
+
+STUDENT_PASSWORD = "Local-Test-Route!5m6e"
+
+
+async def register_student(client):
+    registration = {"username": f"student-{uuid4().hex}", "password": STUDENT_PASSWORD}
+    response = await client.post("/v1/account/register", json=registration)
+    assert response.status_code == 201, response.text
+    credentials = {**registration, "device_credential": secrets.token_urlsafe(32), "device_name": "校内测试机"}
+    response = await client.post("/v1/account/login", json=credentials)
+    assert response.status_code == 200, response.text
+    return credentials, response.json()
+
+
+def hidden_field(response, name):
+    match = re.search(rf'\bname="{name}" value="([^"]+)"', response.text)
+    assert match is not None, f"Admin form is missing {name}"
+    return match[1]
+
+
+@pytest.fixture
+async def admin_client(interview_application):
+    app, _ = interview_application
+    username = f"operator-{uuid4().hex}"
+    operator = await sync_to_async(get_user_model().objects.create_superuser)(username, STUDENT_PASSWORD)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as browser:
+        login_url = "/admin/login/?next=/admin/"
+        login_page = await browser.get(login_url)
+        signed_in = await browser.post(login_url, data={
+            "username": username, "password": STUDENT_PASSWORD,
+            "csrfmiddlewaretoken": hidden_field(login_page, "csrfmiddlewaretoken"), "next": "/admin/",
+        })
+        assert signed_in.status_code == 302, signed_in.text[:500]
+        yield browser, operator.pk
+
+
+async def test_campus_registration_creates_zero_balance_and_ordinary_user(store, interview_api):
+    client, _, _ = interview_api
+    credentials, login = await register_student(client)
+    assert (await client.get("/v1/account/balance", headers=auth(login))).json() == {
+        "gift_seconds": 0, "paid_seconds": 0,
+    }
+    empty = await start_interview(client, login)
+    assert empty.status_code == 409 and empty.json()["detail"]["code"] == "balance_exhausted"
+    duplicate = await client.post("/v1/account/register", json={
+        "username": credentials["username"], "password": STUDENT_PASSWORD,
+    })
+    assert duplicate.status_code == 409 and duplicate.json()["detail"]["code"] == "username_taken"
+    attempted_staff = await client.post("/v1/account/register", json={
+        "username": f"staff-{uuid4().hex}", "password": STUDENT_PASSWORD, "is_staff": True,
+    })
+    assert attempted_staff.status_code == 422
+    assert (await client.post("/v1/account/login", json={**credentials, "password": "incorrect"})).status_code == 401
+    async with store.pool.connection() as db:
+        row = await fetch_one(db, """
+            SELECT u.status, u.password, u.is_staff, u.is_superuser, u.phone_e164, u.wechat_open_id, u.last_login,
+                   b.gift_seconds, b.paid_seconds
+            FROM interviewmate.users u JOIN interviewmate.minute_balances b USING (user_id)
+            WHERE u.user_id = %s
+        """, (login["user_id"],))
+    assert row["status"] == "active" and not row["is_staff"] and not row["is_superuser"]
+    assert row["phone_e164"] is None and row["wechat_open_id"] is None
+    assert row["last_login"] is not None
+    assert row["password"].startswith("pbkdf2_sha256$") and STUDENT_PASSWORD not in row["password"]
+    assert (row["gift_seconds"], row["paid_seconds"]) == (0, 0)
+
+
+async def test_admin_grant_http_permissions_and_concurrent_replay(store, interview_api, admin_client):
+    student, advance, _ = interview_api
+    administrator, admin_id = admin_client
+    credentials, login = await register_student(student)
+    user_id = login["user_id"]
+    gift_url = f"/admin/accounts/user/{user_id}/gift/"
+    form = await administrator.get(gift_url)
+    assert form.status_code == 200
+    request_id = hidden_field(form, "request_id")
+    reason = "校内课程内测"
+    gift = {"request_id": request_id, "minutes": 30, "reason": reason}
+    student_login = await student.get("/admin/login/")
+    student_csrf = hidden_field(student_login, "csrfmiddlewaretoken")
+    admin_denied = await student.post("/admin/login/", data={
+        "username": credentials["username"], "password": STUDENT_PASSWORD, "csrfmiddlewaretoken": student_csrf,
+    })
+    assert admin_denied.status_code == 200 and "interviewmate_admin" not in student.cookies
+    unauthorized = await student.post(gift_url, data={**gift, "csrfmiddlewaretoken": student_csrf}, headers=auth(login))
+    assert unauthorized.status_code == 302 and "/admin/login/" in unauthorized.headers["location"]
+    assert (await administrator.post(gift_url, data=gift)).status_code == 403
+    with pytest.raises(AccountError, match="admin_required"):
+        await store.grant_minutes(UUID(user_id), admin_id=UUID(user_id), request_id=uuid4(), minutes=30, reason=reason)
+
+    grant = {**gift, "csrfmiddlewaretoken": hidden_field(form, "csrfmiddlewaretoken")}
+    invalid = await administrator.post(gift_url, data={**grant, "minutes": 0})
+    assert invalid.status_code == 200 and "赠送成功" not in invalid.text
+    deliveries = await asyncio.gather(
+        administrator.post(gift_url, data=grant),
+        administrator.post(gift_url, data=grant),
+    )
+    assert [(delivery.status_code, "赠送成功" in delivery.text) for delivery in deliveries] == [(200, True)] * 2
+    assert (await administrator.post(gift_url, data={**grant, "reason": "另一笔赠送"})).status_code == 409
+    async with store.pool.connection() as db:
+        audit = await fetch_all(db, """
+            SELECT actor_identifier, reason, before_values, after_values FROM interviewmate.admin_audit_log
+            WHERE target_user_id = %s AND action = 'gift_minutes'
+        """, (user_id,))
+    assert len(audit) == 1 and audit[0]["actor_identifier"] == str(admin_id)
+    assert audit[0]["reason"] == reason and audit[0]["after_values"]["request_id"] == request_id
+    assert all(audit[0]["after_values"]["entry_id"] in delivery.text for delivery in deliveries)
+    assert (await student.get("/v1/account/balance", headers=auth(login))).json()["gift_seconds"] == 1800
+
+    scene = (await start_interview(student, login)).json()
+    assert scene["billing_mode"] == "minutes" and scene["reserved_seconds"] == 1800
+    advance(12)
+    url = f"/v1/interviews/{scene['interview_session_id']}/end"
+    first, retry = await asyncio.gather(student.post(url, headers=auth(login)), student.post(url, headers=auth(login)))
+    assert first.status_code == retry.status_code == 200
+    assert first.json() == retry.json()
+    assert first.json()["charged_seconds"] == 12
+    assert (await student.get("/v1/account/balance", headers=auth(login))).json()["gift_seconds"] == 1788
+    entries = (await student.get("/v1/account/ledger", headers=auth(login))).json()["entries"]
+    by_kind = {entry["entry_kind"]: entry for entry in entries}
+    assert len(entries) == 2
+    assert by_kind["gift"]["gift_delta_seconds"] == 1800 and by_kind["gift"]["admin_action_id"] == request_id
+    assert by_kind["usage"]["gift_delta_seconds"] == -12
+
+
+async def test_open_grant_and_settlement_use_independent_connections(store, interview_api, admin_client):
+    client, advance, app_store = interview_api
+    store.clock = app_store.clock
+    _, admin_id = admin_client
+    _, login = await register_student(client)
+    user_id = UUID(login["user_id"])
+    await store.grant_minutes(user_id, admin_id=admin_id, request_id=uuid4(), minutes=1, reason="第一笔")
+    open_results = await asyncio.gather(
+        app_store.start_interview(login["token"], uuid4()),
+        store.start_interview(login["token"], uuid4()),
+        return_exceptions=True,
+    )
+    (scene,) = [result for result in open_results if isinstance(result, dict)]
+    (rejected,) = [result for result in open_results if isinstance(result, AccountError)]
+    assert scene["reserved_seconds"] == 60 and rejected.code == "interview_in_progress"
+    advance(15)
+
+    async with asyncio.TaskGroup() as tasks:
+        async with store.pool.connection() as blocker:
+            await blocker.execute("SELECT user_id FROM interviewmate.users WHERE user_id = %s FOR UPDATE", (user_id,))
+            gift = tasks.create_task(store.grant_minutes(
+                user_id, admin_id=admin_id, request_id=uuid4(), minutes=1, reason="并发入账",
+            ))
+            end = tasks.create_task(app_store.interview(login["token"], scene["interview_session_id"], end=True))
+            async with asyncio.timeout(5):
+                while True:
+                    await blocker.execute("SELECT pg_stat_clear_snapshot()")
+                    waiting = await fetch_one(blocker, """
+                        SELECT count(*) AS count FROM pg_stat_activity
+                        WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0
+                          AND query LIKE '%FOR UPDATE%'
+                    """)
+                    if waiting["count"] >= 2:
+                        break
+                    await asyncio.sleep(0.01)
+            assert not gift.done() and not end.done()
+    assert gift.result()["gift_delta_seconds"] == 60 and end.result()["charged_seconds"] == 15
+    assert await store.balance(login["token"]) == {"gift_seconds": 105, "paid_seconds": 0}
+    ledger = await store.ledger(login["token"], 0)
+    assert len(ledger) == 3 and sum(row["gift_delta_seconds"] for row in ledger) == 105
+
+
+async def test_admin_can_find_user_and_disable_active_scene(store, interview_api, admin_client):
+    student, advance, _ = interview_api
+    administrator, admin_id = admin_client
+    credentials, login = await register_student(student)
+    user_id = UUID(login["user_id"])
+    await store.grant_minutes(user_id, admin_id=admin_id, request_id=uuid4(), minutes=1, reason="停用测试")
+    scene = (await start_interview(student, login)).json()
     advance(10)
-    path = f"/v1/interviews/{scene['interview_session_id']}"
-    result = (await client.post(path + "/end", headers=auth(login))).json()
-    assert result["elapsed_seconds"] == 10 and result["charged_seconds"] == 0
-    assert (await start_interview(client, login)).json()["detail"]["code"] == "balance_exhausted"
+    scene_url = f"/v1/interviews/{scene['interview_session_id']}"
+    assert (await student.post(scene_url + "/heartbeat", json={"sequence": 1}, headers=auth(login))).status_code == 200
+
+    user_url = "/admin/accounts/user/"
+    users = await administrator.get(user_url, params={"q": credentials["username"]})
+    assert users.status_code == 200 and credentials["username"] in users.text
+    for path in (f"user/{user_id}/change/", f"devicebinding/?user__user_id__exact={user_id}",
+                 f"minuteledger/?user__user_id__exact={user_id}"):
+        assert (await administrator.get(f"/admin/accounts/{path}")).status_code == 200
+    disabled = await administrator.post(user_url, data={
+        "action": "disable_accounts", "_selected_action": str(user_id), "index": 0,
+        "csrfmiddlewaretoken": hidden_field(users, "csrfmiddlewaretoken"),
+    })
+    assert disabled.status_code == 302
+    assert (await student.get("/v1/account/me", headers=auth(login))).status_code == 401
+    assert (await student.get(scene_url, headers=auth(login))).status_code == 401
+    assert (await student.post("/v1/account/login", json=credentials)).status_code == 401
+    async with store.pool.connection() as db:
+        closed = await fetch_one(db, """
+            SELECT end_reason, charged_seconds FROM interviewmate.interview_sessions WHERE interview_session_id = %s
+        """, (scene["interview_session_id"],))
+    assert closed == {"end_reason": "revoked", "charged_seconds": 10}

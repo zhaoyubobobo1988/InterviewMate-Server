@@ -1,0 +1,21 @@
+{% extends "admin/base_site.html" %}
+
+{% block content %}
+  <p>用户 {{ target }}（{{ target.pk }}）</p>
+  {% if receipt %}
+    <p>赠送成功，增加 {{ receipt.gift_delta_seconds }} 秒。</p>
+    <dl>
+      <dt>请求编号</dt><dd>{{ receipt.request_id }}</dd>
+      <dt>流水编号</dt><dd>{{ receipt.entry_id }}</dd>
+      <dt>入账后的赠送余额</dt><dd>{{ receipt.gift_seconds }} 秒</dd>
+      <dt>入账后的付费余额</dt><dd>{{ receipt.paid_seconds }} 秒</dd>
+    </dl>
+  {% else %}
+    <form method="post">
+      {% csrf_token %}
+      {{ form.as_p }}
+      <button type="submit">确认赠送</button>
+    </form>
+  {% endif %}
+  <p><a href="{% url 'admin:accounts_user_changelist' %}">返回用户列表</a></p>
+{% endblock %}

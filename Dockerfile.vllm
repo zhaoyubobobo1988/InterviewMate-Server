@@ -4,20 +4,21 @@ USER root
 RUN pip install --no-cache-dir --index-url https://pypi.tuna.tsinghua.edu.cn/simple "vllm==0.14.0"
 # Match the newer Pydantic and Starlette required by vLLM while retaining
 # the Hugging Face Hub version supported by Transformers 4.57.6.
-COPY requirements-live.txt requirements-accounts-db.txt /app/
-RUN pip install --no-cache-dir --index-url https://pypi.tuna.tsinghua.edu.cn/simple "gradio==6.15.1" -r /app/requirements-live.txt -r /app/requirements-accounts-db.txt \
+COPY requirements-live.txt requirements-accounts.txt requirements-accounts-db.txt /app/
+RUN pip install --no-cache-dir --index-url https://pypi.tuna.tsinghua.edu.cn/simple "gradio==6.15.1" -r /app/requirements-live.txt -r /app/requirements-accounts.txt \
     && pip check
 # Triton compiles the model's rotary-position kernel during startup.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends gcc g++ \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --chown=1004:1004 app.py answers.py answer_worker.py serve.py api_common.py nginx.conf scheduler.py users.py vllm_backend.py bench_vllm.py test_app.py test_scheduler.py test_users.py test_answers.py test_answer_worker.py /app/
+COPY --chown=1004:1004 app.py answers.py answer_worker.py serve.py api_common.py nginx.conf nginx.business.conf scheduler.py users.py vllm_backend.py bench_vllm.py test_app.py test_scheduler.py test_users.py test_answers.py test_answer_worker.py /app/
 COPY --chown=1004:1004 rag_gateway.py /app/
 COPY --chown=1004:1004 rag/ /app/rag/
 COPY --chown=1004:1004 accounts/ /app/accounts/
 RUN if ! command -v nginx >/dev/null; then apt-get update && apt-get install -y --no-install-recommends nginx && rm -rf /var/lib/apt/lists/*; fi
-RUN chmod 0644 /app/*.py /app/nginx.conf && install -d -m 0700 -o 1004 -g 1004 /data
+RUN IM_DJANGO_SECRET_KEY=collectstatic python -m django collectstatic --settings=accounts.settings --noinput --verbosity 0 \
+    && chmod 0644 /app/*.py /app/nginx*.conf && install -d -m 0700 -o 1004 -g 1004 /data
 # The numeric container UID has no passwd entry for getpass.getuser().
 ENV USER=asr LOGNAME=asr TORCHINDUCTOR_CACHE_DIR=/tmp/torchinductor VLLM_NO_USAGE_STATS=1
 USER 1004:1004

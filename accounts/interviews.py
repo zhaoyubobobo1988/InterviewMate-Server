@@ -29,7 +29,7 @@ async def settle_interview(db, interview, end, reason):
 
     elapsed = int((end - interview["started_at"]).total_seconds())
     charged = interview["charged_seconds"]
-    if interview["billing_mode"] == "minutes" and elapsed > charged:
+    if elapsed > charged:
         balance = await fetch_one(db, """
             SELECT gift_seconds, paid_seconds FROM interviewmate.minute_balances
             WHERE user_id = %s FOR UPDATE

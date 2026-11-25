@@ -1,6 +1,7 @@
 """Run ASR, Answer, optional Business API, and the public Nginx router."""
 
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -44,10 +45,7 @@ def main() -> int:
         routes = Path("/tmp/interviewmate-business.d/routes.conf")
         if os.environ.get("IM_ACCOUNTS_DATABASE_URL"):
             routes.parent.mkdir(exist_ok=True)
-            routes.write_text(
-                "location ~ ^/v1/(account|interviews)/ { proxy_pass http://127.0.0.1:9200; }\n",
-                encoding="utf-8",
-            )
+            shutil.copyfile(Path(__file__).with_name("nginx.business.conf"), routes)
             children.append(subprocess.Popen(
                 [*uvicorn, "accounts.service:create_app", "--factory", "--port", "9200", *listen], env=asr_env,
             ))
