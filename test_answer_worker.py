@@ -1,12 +1,31 @@
 import asyncio
 import unittest
 from contextlib import aclosing
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
-from answer_worker import BATCH_CHARS, MAX_BUFFERED_CHARS, coalesce
+from answer_worker import BATCH_CHARS, MAX_BUFFERED_CHARS, coalesce, interview_answer_events
 from answers import UpstreamError
 
 
 class AnswerWorkerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_interview_stream_that_already_sent_text_can_finish_after_expiry(self):
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 0.15
+        request = SimpleNamespace(state=SimpleNamespace(interview_deadline=deadline))
+
+        async def events():
+            yield {"type": "delta", "delta": "第一段"}
+            await asyncio.sleep(max(0.0, deadline - loop.time()) + 0.01)
+            yield {"type": "delta", "delta": "结尾"}
+            yield {"type": "done"}
+
+        with patch("answer_worker.authenticate_interview", new_callable=AsyncMock) as authorize:
+            result = [event async for event in interview_answer_events(events(), request)]
+        self.assertGreater(loop.time(), deadline)
+        self.assertEqual([event["type"] for event in result], ["delta", "delta", "done"])
+        authorize.assert_awaited_once_with(request)
+
     async def test_first_visible_text_and_timed_batch(self):
         release = asyncio.Event()
 

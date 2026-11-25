@@ -15,7 +15,10 @@ from pydantic import BaseModel, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.websockets import WebSocketState
 
-from api_common import ClientGone, MAX_UPLOAD_BYTES, MODEL_ID, TraceId, authenticate, configure_auth, while_connected
+from api_common import (
+    ClientGone, MAX_UPLOAD_BYTES, MODEL_ID, TraceId, authenticate, authenticate_interview,
+    configure_account_auth, configure_auth, while_connected,
+)
 from scheduler import ContinuousScheduler, Limits, Scheduler
 
 MAX_AUDIO_SECONDS = 300
@@ -62,6 +65,7 @@ async def lifespan(application):
     application.state.backend = backend
     application.state.live_receiving = Counter()
     async with AsyncExitStack() as resources:
+        await configure_account_auth(application, resources)
         if backend == "vllm":
             from vllm_backend import VllmASR
 
@@ -241,7 +245,7 @@ async def status(user_id: Annotated[str, Depends(authenticate)]):
 @app.post("/v1/audio/transcriptions")
 async def transcribe(
     request: Request,
-    user_id: Annotated[str, Depends(authenticate)],
+    user_id: Annotated[str, Depends(authenticate_interview)],
     file: Annotated[UploadFile, File()],
     model: Annotated[str, Form(max_length=256)] = MODEL_ID,
     response_format: Annotated[str, Form(max_length=20)] = "json",
@@ -257,7 +261,16 @@ async def transcribe(
     if prompt.strip():
         context += "\n" + prompt.strip()
 
-    response = await _transcribe_upload(request, file, user_id, context, start)
+    cutoff = asyncio.timeout_at(getattr(request.state, "interview_deadline", None))
+    try:
+        async with cutoff:
+            response = await _transcribe_upload(request, file, user_id, context, start)
+    except TimeoutError as error:
+        if not cutoff.expired():
+            raise
+        raise HTTPException(409, {"code": "balance_exhausted", "message": "本场时长用完"}) from error
+    if hasattr(request.state, "interview_deadline"):
+        await authenticate_interview(request)
     result = response.pop("result")
     return {
         "text": result.text,

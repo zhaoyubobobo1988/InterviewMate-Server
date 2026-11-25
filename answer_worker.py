@@ -19,7 +19,10 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
 from answers import AnswerContext, AnswerContextRequest, AnswerRequest, AnswerService, ContextStore, UpstreamError, build_messages, search
-from api_common import ClientGone, MAX_UPLOAD_BYTES, MODEL_ID, authenticate, configure_auth, while_connected
+from api_common import (
+    ClientGone, MAX_UPLOAD_BYTES, MODEL_ID, authenticate, authenticate_interview,
+    configure_account_auth, configure_auth, while_connected,
+)
 from rag.models import DocumentKind
 from rag_gateway import RagGateway, RagOverloaded
 
@@ -203,6 +206,35 @@ async def rag_answer_events(service, context, question, gateway, request_id, cap
         capacity.release(ticket)
 
 
+async def interview_answer_events(events, request):
+    deadline = request.state.interview_deadline
+    async with aclosing(events):
+        while True:
+            cutoff = asyncio.timeout_at(deadline)
+            try:
+                async with cutoff:
+                    event = await anext(events)
+                    visible = event and event["type"] == "delta" and event["delta"].strip()
+                    if visible:
+                        await authenticate_interview(request)
+            except StopAsyncIteration:
+                return
+            except TimeoutError:
+                if not cutoff.expired():
+                    raise
+                yield {"type": "error", "code": "balance_exhausted", "message": "本场时长用完"}
+                return
+            except HTTPException as error:
+                detail = error.detail if isinstance(error.detail, dict) else {"message": error.detail}
+                yield {"type": "error", "message": "本场面试已结束", **detail}
+                return
+            yield event
+            if visible:
+                break
+        async for event in events:
+            yield event
+
+
 class AnswerResponse(StreamingResponse):
     def __init__(self, events, ids, capacity=None, ticket=None):
         self.capacity = capacity
@@ -245,6 +277,7 @@ async def lifespan(application):
     ))
     application.state.answers = AnswerService.from_env()
     async with AsyncExitStack() as stack:
+        await configure_account_auth(application, stack)
         application.state.asr_client = await stack.enter_async_context(httpx.AsyncClient(
             base_url="http://127.0.0.1:8001", timeout=httpx.Timeout(300.0, connect=3.0), trust_env=False,
         ))
@@ -351,7 +384,7 @@ async def upload_knowledge_document(
 
 @app.post("/v1/answers")
 @app.post("/v1/answers/stream")
-async def answers(payload: AnswerRequest, user_id: Annotated[str, Depends(authenticate)]):
+async def answers(request: Request, payload: AnswerRequest, user_id: Annotated[str, Depends(authenticate_interview)]):
     service = require_answer_service()
     capacity = app.state.capacity
     if payload.knowledge_mode == "server":
@@ -361,6 +394,8 @@ async def answers(payload: AnswerRequest, user_id: Annotated[str, Depends(authen
             ids["request_id"] = payload.request_id
         events = rag_answer_events(service, context, payload.question, app.state.rag,
                                    ids["answer_request_id"], capacity, payload.trace_timings)
+        if hasattr(request.state, "interview_deadline"):
+            events = interview_answer_events(events, request)
         return AnswerResponse(events, ids)
     ticket = capacity.reserve()
     deadline = asyncio.get_running_loop().time() + capacity.wait_seconds
@@ -369,9 +404,11 @@ async def answers(payload: AnswerRequest, user_id: Annotated[str, Depends(authen
         ids = {"question_id": payload.question_id or uuid4().hex, "answer_request_id": uuid4().hex}
         if payload.request_id is not None:
             ids["request_id"] = payload.request_id
-        return AnswerResponse(answer_events(service, context, payload.question, ticket, deadline,
-                                            trace_timings=payload.trace_timings),
-                              ids, capacity, ticket)
+        events = answer_events(service, context, payload.question, ticket, deadline,
+                               trace_timings=payload.trace_timings)
+        if hasattr(request.state, "interview_deadline"):
+            events = interview_answer_events(events, request)
+        return AnswerResponse(events, ids, capacity, ticket)
     except BaseException:
         capacity.release(ticket)
         raise
@@ -408,6 +445,8 @@ async def audio_answers(
     prompt: Annotated[str, Form(max_length=4000)] = "",
 ):
     """Preserve installed clients' single POST with transcript and answer SSE."""
+    if request.headers["authorization"].startswith("Bearer ims_"):
+        raise HTTPException(409, {"code": "separate_interview_routes_required", "message": "请分别调用转写和回答接口"})
     service = require_answer_service()
     context = await require_context(user_id, context_id)
     if not file.size or file.size > MAX_UPLOAD_BYTES:

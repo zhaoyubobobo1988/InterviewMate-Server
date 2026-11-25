@@ -5,7 +5,9 @@ import hashlib
 import hmac
 import logging
 import os
+from time import monotonic
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import HTTPException
 from pydantic import Field
@@ -48,10 +50,55 @@ def configure_auth(application):
     application.state.registry = UserRegistry(os.environ.get("ASR_USERS_FILE"))
 
 
+async def configure_account_auth(application, resources):
+    database_url = os.environ.get("IM_ACCOUNTS_DATABASE_URL")
+    if database_url:
+        from accounts.store import open_store
+
+        application.state.accounts = await resources.enter_async_context(open_store(database_url))
+        resources.callback(delattr, application.state, "accounts")
+
+
+async def account_identity(connection, token, require_interview):
+    if not hasattr(connection.app.state, "accounts") or connection.scope["type"] != "http":
+        raise HTTPException(401, "Invalid API key")
+
+    from accounts.store import AccountError
+
+    store = connection.app.state.accounts
+    try:
+        if not require_interview:
+            account = await store.profile(token)
+            return str(account["user_id"])
+        raw_id = connection.headers.get("X-Interview-Session-Id", "")
+        try:
+            interview_id = UUID(raw_id)
+        except ValueError as error:
+            raise HTTPException(422, {"code": "interview_session_required", "message": "请提供本场面试 ID"}) from error
+        grant = await store.interview(token, interview_id, require_open=True)
+        remaining = grant["remaining_seconds"]
+        connection.state.interview_deadline = (
+            asyncio.get_running_loop().time() + remaining - (monotonic() - grant["measured_at"])
+            if remaining is not None else None
+        )
+        return str(grant["user_id"])
+    except AccountError as error:
+        raise HTTPException(error.status, {"code": error.code}) from error
+
+
+async def authenticate_interview(connection: HTTPConnection) -> str:
+    authorization = connection.headers.get("authorization", "")
+    if authorization.startswith("Bearer ims_"):
+        return await account_identity(connection, authorization[7:], require_interview=True)
+    return await authenticate(connection)
+
+
 async def authenticate(connection: HTTPConnection) -> str:
     authorization = connection.headers.get("authorization")
     if authorization is None or not authorization.startswith("Bearer "):
         raise HTTPException(401, "Invalid API key")
+    if authorization.startswith("Bearer ims_"):
+        return await account_identity(connection, authorization[7:], require_interview=False)
 
     state = connection.app.state
     digest = hashlib.sha256(authorization[7:].encode()).hexdigest()

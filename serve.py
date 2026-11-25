@@ -1,4 +1,4 @@
-"""Run one ASR API, four Answer workers and the public Nginx router."""
+"""Run ASR, Answer, optional Business API, and the public Nginx router."""
 
 import os
 import signal
@@ -41,6 +41,18 @@ def main() -> int:
         children.append(subprocess.Popen([*uvicorn, "app:app", "--port", "8001", "--ws-max-size", "32768", *listen], env=asr_env))
         for port in range(9100, 9104):
             children.append(subprocess.Popen([*uvicorn, "answer_worker:app", "--port", str(port), *listen]))
+        routes = Path("/tmp/interviewmate-business.d/routes.conf")
+        if os.environ.get("IM_ACCOUNTS_DATABASE_URL"):
+            routes.parent.mkdir(exist_ok=True)
+            routes.write_text(
+                "location ~ ^/v1/(account|interviews)/ { proxy_pass http://127.0.0.1:9200; }\n",
+                encoding="utf-8",
+            )
+            children.append(subprocess.Popen(
+                [*uvicorn, "accounts.service:create_app", "--factory", "--port", "9200", *listen], env=asr_env,
+            ))
+        else:
+            routes.unlink(missing_ok=True)
         children.append(subprocess.Popen(["nginx", "-c", nginx_conf], env=asr_env))
         while not shutdown.wait(0.2):
             for child in children:

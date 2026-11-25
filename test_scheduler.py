@@ -315,6 +315,30 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["result"].text, "short")
         self.assertEqual(scheduler.snapshot()["outstanding_audio_seconds"], 0)
 
+    async def test_continuous_cancellation_aborts_request_and_releases_slot(self):
+        entered, cleaned = asyncio.Event(), asyncio.Event()
+
+        async def infer(_samples, context, _request_id):
+            if context == "cancel me":
+                entered.set()
+                try:
+                    await asyncio.Future()
+                finally:
+                    cleaned.set()
+            return SimpleNamespace(text=context, language="Chinese")
+
+        scheduler = ContinuousScheduler(infer, Limits(batch_size=1))
+        self.schedulers.append(scheduler)
+        cancelled = await self.enqueue(scheduler, "a", "cancel me")
+        successor = await self.enqueue(scheduler, "b", "next")
+        await asyncio.wait_for(entered.wait(), 1)
+        scheduler.cancel(cancelled)
+        self.assertTrue(cancelled.future.cancelled())
+        self.assertEqual(scheduler.running, 1)
+        await asyncio.wait_for(cleaned.wait(), 1)
+        self.assertEqual((await asyncio.wait_for(successor.future, 1))["result"].text, "next")
+        self.assertEqual(scheduler.snapshot()["outstanding_audio_seconds"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

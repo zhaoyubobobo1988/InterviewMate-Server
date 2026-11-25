@@ -292,6 +292,14 @@ class ContinuousScheduler(Scheduler):
         self.active = {}
         super().__init__(infer, limits)
 
+    def cancel(self, job):
+        task = self.active.get(job) if not job.future.done() else None
+        super().cancel(job)
+        if task is not None:
+            # vLLM aborts an individual request when its generation task is cancelled.
+            task.cancel()
+            task.add_done_callback(lambda _: self._release_active(job))
+
     async def _run(self):
         while not self.closing:
             await self.wake.wait()
@@ -301,7 +309,13 @@ class ContinuousScheduler(Scheduler):
             slots = self.limits.batch_size - self.running
             for job in self._take(slots):
                 self.active[job] = asyncio.create_task(self._transcribe(job))
-        await asyncio.gather(*self.active.values())
+        await asyncio.gather(*self.active.values(), return_exceptions=True)
+
+    def _release_active(self, job):
+        if self.active.pop(job, None) is not None:
+            self.running -= 1
+            self._release(job)
+            self.wake.set()
 
     async def _transcribe(self, job):
         started = time.perf_counter()
@@ -318,7 +332,4 @@ class ContinuousScheduler(Scheduler):
             # Each engine submission carries one audio and has its own result.
             self._complete(job, result, (time.perf_counter() - started) * 1000, batch_size=1)
         finally:
-            del self.active[job]
-            self.running -= 1
-            self._release(job)
-            self.wake.set()
+            self._release_active(job)

@@ -28,7 +28,7 @@ services:
       - /tmp:size=1g,mode=1777
     shm_size: 2gb
     mem_limit: 24g
-    cpus: 8
+    cpus: 16
     deploy:
       resources:
         reservations:
