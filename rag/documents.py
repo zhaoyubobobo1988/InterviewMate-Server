@@ -37,7 +37,14 @@ def markdown_pages(data: bytes, file_type: str) -> list[tuple[int | None, str]]:
         if file_type == "pdf":
             pdf = PdfReader(BytesIO(data))
             if pdf.is_encrypted:
-                raise InvalidDocument("pdf_encrypted")
+                # Many publishing PDFs only carry an owner password; an empty
+                # user password still opens them.
+                try:
+                    unlocked = bool(pdf.decrypt(""))
+                except Exception:
+                    unlocked = False
+                if not unlocked:
+                    raise InvalidDocument("pdf_encrypted")
             if len(pdf.pages) > MAX_PAGES:
                 raise InvalidDocument("too_many_pages")
         else:
