@@ -9,6 +9,10 @@ from .db import fetch_one
 OFFLINE_GRACE = timedelta(seconds=30)
 
 
+def is_disconnected(interview, now):
+    return now - interview["last_seen_at"] >= OFFLINE_GRACE
+
+
 async def active_interview(db, user_id):
     return await fetch_one(db, """
         SELECT * FROM interviewmate.interview_sessions
@@ -17,7 +21,7 @@ async def active_interview(db, user_id):
 
 
 async def expire_interview(db, interview, now):
-    if interview is not None and interview["ended_at"] is None and now - interview["last_seen_at"] >= OFFLINE_GRACE:
+    if interview is not None and interview["ended_at"] is None and is_disconnected(interview, now):
         return await settle_interview(db, interview, interview["last_seen_at"], "disconnected")
     return interview
 

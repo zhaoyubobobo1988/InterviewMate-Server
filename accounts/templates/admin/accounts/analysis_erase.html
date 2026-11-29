@@ -1,0 +1,5 @@
+{% extends "admin/base_site.html" %}
+{% block content %}
+<p>按用户清理会覆盖该用户当前已有的全部场次。清理后无法从分析后台恢复原文或录音。</p>
+<form method="post">{% csrf_token %}{{ form.as_p }}<button type="submit">确认清理分析副本</button></form>
+{% endblock %}

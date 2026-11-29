@@ -17,10 +17,15 @@ import httpx
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
+from starlette.requests import ClientDisconnect
 
-from answers import AnswerContext, AnswerContextRequest, AnswerRequest, AnswerService, ContextStore, UpstreamError, build_messages, search
+from accounts.archive_capture import begin_capture
+from answers import (
+    AnswerContext, AnswerContextRequest, AnswerRequest, AnswerService, CampusAnswerRequest,
+    ContextStore, UpstreamError, build_messages, search,
+)
 from api_common import (
-    ClientGone, MAX_UPLOAD_BYTES, MODEL_ID, authenticate, authenticate_interview,
+    ClientGone, InterviewAuthorization, MAX_UPLOAD_BYTES, MODEL_ID, authenticate, authenticate_interview,
     configure_account_auth, configure_auth, while_connected,
 )
 from rag.models import DocumentKind
@@ -131,10 +136,15 @@ class AnswerCapacity:
             self.active -= 1
 
 
-async def answer_events(service, context, question, ticket, deadline, knowledge=None, trace_timings=False):
-    yield {"type": "queued", "question": question}
+async def answer_events(service, context, question, ticket, deadline, knowledge=None, trace_timings=False, archive=None):
+    queued_at = perf_counter()
     try:
-        await asyncio.wait_for(asyncio.shield(ticket), timeout=deadline - asyncio.get_running_loop().time())
+        yield {"type": "queued", "question": question}
+        try:
+            await asyncio.wait_for(asyncio.shield(ticket), timeout=deadline - asyncio.get_running_loop().time())
+        finally:
+            if archive is not None:
+                archive.event["metrics"]["queue_ms"] = round((perf_counter() - queued_at) * 1000)
     except TimeoutError:
         yield {"type": "error", "code": "answer_queue_timeout", "message": "等待回答超时，请稍后提交"}
         return
@@ -144,7 +154,8 @@ async def answer_events(service, context, question, ticket, deadline, knowledge=
         knowledge = {"enabled": context.knowledge_enabled, "strict": context.knowledge_strict, "sources": sources}
     yield {"type": "knowledge", **knowledge}
     sources = knowledge["sources"]
-    upstream = service.iter_deltas(build_messages(context, question, sources))
+    messages = build_messages(context, question, sources)
+    upstream = service.iter_deltas(messages, on_usage=archive.record_usage) if archive is not None else service.iter_deltas(messages)
     batches = coalesce(upstream)
     upstream_started = perf_counter()
     try:
@@ -158,6 +169,8 @@ async def answer_events(service, context, question, ticket, deadline, knowledge=
         yield {"type": "error", "code": error.code, "message": error.message}
         return
     finally:
+        if archive is not None:
+            archive.event["generation_ms"] = round((perf_counter() - upstream_started) * 1000)
         with anyio.CancelScope(shield=True):
             try:
                 await batches.aclose()
@@ -166,7 +179,7 @@ async def answer_events(service, context, question, ticket, deadline, knowledge=
     yield {"type": "done"}
 
 
-async def rag_answer_events(service, context, question, gateway, request_id, capacity, trace_timings=False):
+async def rag_answer_events(service, context, question, gateway, request_id, capacity, trace_timings=False, archive=None):
     yield {"type": "queued", "question": question, "stage": "rag"}
     sources, reason, timings = [], "index_unavailable", {}
     if gateway is not None and context.user_id != "legacy":
@@ -182,6 +195,16 @@ async def rag_answer_events(service, context, question, gateway, request_id, cap
             retrieving.cancel()
             with anyio.CancelScope(shield=True):
                 await asyncio.gather(retrieving, return_exceptions=True)
+
+    if archive is not None:
+        metrics = archive.event["metrics"]
+        metrics.update(rag_hit=bool(sources), rag_fallback=not sources, rag_recall_count=len(sources))
+        if reason in {"grounded", "no_evidence", "index_unavailable", "rag_unavailable"}:
+            metrics["rag_reason"] = reason
+        for source, key in (("total", "rag_retrieval_ms"), ("reranker_request", "rag_rerank_ms"),
+                            ("rag_queue", "rag_queue_ms")):
+            if source in timings:
+                metrics[key] = timings[source]
 
     prompt = context.system_prompt
     if sources:
@@ -199,7 +222,7 @@ async def rag_answer_events(service, context, question, gateway, request_id, cap
         return
     deadline = asyncio.get_running_loop().time() + capacity.wait_seconds
     try:
-        async with aclosing(answer_events(service, context, question, ticket, deadline, knowledge, trace_timings)) as events:
+        async with aclosing(answer_events(service, context, question, ticket, deadline, knowledge, trace_timings, archive)) as events:
             async for event in events:
                 yield event
     finally:
@@ -207,39 +230,29 @@ async def rag_answer_events(service, context, question, gateway, request_id, cap
 
 
 async def interview_answer_events(events, request):
-    deadline = request.state.interview_deadline
+    grant = InterviewAuthorization(request, authenticate_interview)
     async with aclosing(events):
         while True:
-            cutoff = asyncio.timeout_at(deadline)
             try:
-                async with cutoff:
-                    event = await anext(events)
-                    visible = event and event["type"] == "delta" and event["delta"].strip()
-                    if visible:
-                        await authenticate_interview(request)
+                event = await grant.wait(anext(events))
+                if not grant.body_started and event and event["type"] == "delta" and event["delta"].strip():
+                    await grant.refresh(first_body=True)
             except StopAsyncIteration:
-                return
-            except TimeoutError:
-                if not cutoff.expired():
-                    raise
-                yield {"type": "error", "code": "balance_exhausted", "message": "本场时长用完"}
                 return
             except HTTPException as error:
                 detail = error.detail if isinstance(error.detail, dict) else {"message": error.detail}
-                yield {"type": "error", "message": "本场面试已结束", **detail}
+                message = "本场时长用完" if detail.get("code") == "balance_exhausted" else "本场面试已结束"
+                yield {"type": "error", "message": message, **detail}
                 return
-            yield event
-            if visible:
-                break
-        async for event in events:
             yield event
 
 
 class AnswerResponse(StreamingResponse):
-    def __init__(self, events, ids, capacity=None, ticket=None):
+    def __init__(self, events, ids, capacity=None, ticket=None, archive=None):
         self.capacity = capacity
         self.ticket = ticket
         self.events = events
+        self.archive = archive
 
         async def body():
             async for event in events:
@@ -247,13 +260,21 @@ class AnswerResponse(StreamingResponse):
                     yield ": keep-alive\n\n"
                 else:
                     yield "data: " + json.dumps({**event, **ids}, ensure_ascii=False, separators=(",", ":")) + "\n\n"
+                    if archive is not None:
+                        archive.observe_answer(event)
 
         super().__init__(body(), media_type="text/event-stream",
                          headers={**SSE_HEADERS, "X-Request-ID": ids["answer_request_id"]})
 
     async def __call__(self, scope, receive, send):
+        failure = None
         try:
             await super().__call__(scope, receive, send)
+        except ClientDisconnect:
+            raise
+        except Exception as error:
+            failure = error
+            raise
         finally:
             try:
                 with anyio.CancelScope(shield=True):
@@ -262,6 +283,8 @@ class AnswerResponse(StreamingResponse):
             finally:
                 if self.ticket is not None:
                     self.capacity.release(self.ticket)
+                if self.archive is not None:
+                    self.archive.finish(failure)
 
 
 @asynccontextmanager
@@ -272,17 +295,20 @@ async def lifespan(application):
         max_waiting=int(os.environ.get("ANSWER_MAX_WAITING", "75")),
         wait_seconds=float(os.environ.get("ANSWER_QUEUE_TIMEOUT_SECONDS", "30")),
     )
-    application.state.contexts = ContextStore(Path(
-        os.environ.get("ANSWER_CONTEXT_DB", "data/answer-context.sqlite3")
-    ))
     application.state.answers = AnswerService.from_env()
     async with AsyncExitStack() as stack:
         await configure_account_auth(application, stack)
-        application.state.asr_client = await stack.enter_async_context(httpx.AsyncClient(
-            base_url="http://127.0.0.1:8001", timeout=httpx.Timeout(300.0, connect=3.0), trust_env=False,
-        ))
-        application.state.rag = None
         rag_url = os.environ.get("RAG_INTERNAL_URL")
+        if not hasattr(application.state, "accounts") or rag_url:
+            application.state.contexts = ContextStore(Path(
+                os.environ.get("ANSWER_CONTEXT_DB", "data/answer-context.sqlite3")
+            ))
+            stack.callback(delattr, application.state, "contexts")
+        if not hasattr(application.state, "accounts"):
+            application.state.asr_client = await stack.enter_async_context(httpx.AsyncClient(
+                base_url="http://127.0.0.1:8001", timeout=httpx.Timeout(300.0, connect=3.0), trust_env=False,
+            ))
+        application.state.rag = None
         if rag_url:
             token = os.environ["RAG_INTERNAL_TOKEN"]
             if not token:
@@ -309,8 +335,15 @@ def require_answer_service() -> AnswerService:
     return service
 
 
+def require_context_store() -> ContextStore:
+    contexts = getattr(app.state, "contexts", None)
+    if contexts is None:
+        raise HTTPException(404, {"code": "answer_context_disabled", "message": "校内版请随题发送回答设置"})
+    return contexts
+
+
 async def require_context(user_id, context_id):
-    context = await run_in_threadpool(app.state.contexts.get, user_id, context_id)
+    context = await run_in_threadpool(require_context_store().get, user_id, context_id)
     if context is None:
         raise HTTPException(
             409, {"code": "answer_context_missing", "message": "找不到此用户的回答上下文，请重新上传"},
@@ -329,11 +362,12 @@ async def health(user_id: Annotated[str, Depends(authenticate)]):
 
 @app.post("/v1/answer-context")
 async def answer_context(payload: AnswerContextRequest, user_id: Annotated[str, Depends(authenticate)]):
+    contexts = require_context_store()
     service = require_answer_service()
 
     def save():
         context = AnswerContext.build(user_id, payload)
-        app.state.contexts.put(context)
+        contexts.put(context)
         return {"contextId": context.context_id, "model": service.model,
                 "ready": service.ready, "chunkCount": len(context.chunks)}
 
@@ -384,33 +418,50 @@ async def upload_knowledge_document(
 
 @app.post("/v1/answers")
 @app.post("/v1/answers/stream")
-async def answers(request: Request, payload: AnswerRequest, user_id: Annotated[str, Depends(authenticate_interview)]):
-    service = require_answer_service()
+async def answers(
+    request: Request, payload: AnswerRequest | CampusAnswerRequest,
+    user_id: Annotated[str, Depends(authenticate_interview)],
+):
     capacity = app.state.capacity
-    if payload.knowledge_mode == "server":
-        context = await require_context(user_id, payload.contextId)
-        ids = {"question_id": payload.question_id or uuid4().hex, "answer_request_id": uuid4().hex}
-        if payload.request_id is not None:
-            ids["request_id"] = payload.request_id
-        events = rag_answer_events(service, context, payload.question, app.state.rag,
-                                   ids["answer_request_id"], capacity, payload.trace_timings)
-        if hasattr(request.state, "interview_deadline"):
-            events = interview_answer_events(events, request)
-        return AnswerResponse(events, ids)
-    ticket = capacity.reserve()
-    deadline = asyncio.get_running_loop().time() + capacity.wait_seconds
+    server_knowledge = isinstance(payload, AnswerRequest) and payload.knowledge_mode == "server"
+    ids = {"question_id": payload.question_id or uuid4().hex, "answer_request_id": uuid4().hex}
+    if payload.request_id is not None:
+        ids["request_id"] = payload.request_id
+    archive = begin_capture(
+        request, user_id, "answer", ids["question_id"], ids["answer_request_id"],
+        question=payload.question, model=app.state.answers.model, client_request_id=payload.request_id,
+        style=payload.settings.styleName if isinstance(payload, CampusAnswerRequest) else None,
+        metrics={"rag_requested": server_knowledge},
+    )
+    ticket = None
     try:
-        context = await require_context(user_id, payload.contextId)
-        ids = {"question_id": payload.question_id or uuid4().hex, "answer_request_id": uuid4().hex}
-        if payload.request_id is not None:
-            ids["request_id"] = payload.request_id
-        events = answer_events(service, context, payload.question, ticket, deadline,
-                               trace_timings=payload.trace_timings)
+        service = require_answer_service()
+        if not server_knowledge:
+            ticket = capacity.reserve()
+            deadline = asyncio.get_running_loop().time() + capacity.wait_seconds
+        if isinstance(payload, CampusAnswerRequest):
+            context = AnswerContext(
+                context_id=None, user_id=user_id,
+                system_prompt=payload.settings.systemPrompt, style_name=payload.settings.styleName,
+            )
+        else:
+            context = await require_context(user_id, payload.contextId)
+        if archive is not None:
+            archive.event["style"] = context.style_name
+        if server_knowledge:
+            events = rag_answer_events(service, context, payload.question, app.state.rag,
+                                       ids["answer_request_id"], capacity, payload.trace_timings, archive)
+        else:
+            events = answer_events(service, context, payload.question, ticket, deadline,
+                                   trace_timings=payload.trace_timings, archive=archive)
         if hasattr(request.state, "interview_deadline"):
             events = interview_answer_events(events, request)
-        return AnswerResponse(events, ids, capacity, ticket)
-    except BaseException:
-        capacity.release(ticket)
+        return AnswerResponse(events, ids, capacity, ticket, archive)
+    except BaseException as error:
+        if ticket is not None:
+            capacity.release(ticket)
+        if archive is not None:
+            archive.finish(error)
         raise
 
 

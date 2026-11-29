@@ -1,0 +1,22 @@
+{% extends "admin/base_site.html" %}
+{% block content %}
+<p>用户 {{ record.user_id }} · 场次 {{ record.interview_session_id }} · 问题 {{ record.question_id }}</p>
+{% for item in attempts %}
+<section class="module">
+  <h2>{{ item.kind }} · {{ item.status }} · {{ item.created_at|date:"Y-m-d H:i:s" }}</h2>
+  <p>请求 {{ item.request_id }}{% if item.client_request_id %} · 关联请求 {{ item.client_request_id }}{% endif %}</p>
+  {% if item.question %}<h3>问题</h3><div>{{ item.question|linebreaksbr }}</div>{% endif %}
+  {% if item.transcript %}<h3>转写</h3><div>{{ item.transcript|linebreaksbr }}</div>{% endif %}
+  {% if item.answer %}<h3>回答</h3><div>{{ item.answer|linebreaksbr }}</div>{% endif %}
+  {% if item.audio_ready %}<p><audio controls preload="none" src="{% url 'admin:analysis_audio' item.pk %}"></audio></p>{% elif item.kind == "asr" %}<p>尚无可播放的录音。</p>{% endif %}
+  <dl>
+    <dt>模型 / 客户端 / 音源 / 回答风格</dt><dd>{{ item.model|default:"—" }} / {{ item.client_version|default:"—" }} / {{ item.source|default:"—" }} / {{ item.style|default:"—" }}</dd>
+    <dt>音频毫秒 / 字节</dt><dd>{{ item.duration_ms|default_if_none:"—" }} / {{ item.audio_bytes|default_if_none:"—" }}</dd>
+    <dt>总耗时 / 首段正文 / 生成（毫秒）</dt><dd>{{ item.elapsed_ms|default_if_none:"—" }} / {{ item.first_body_ms|default_if_none:"—" }} / {{ item.generation_ms|default_if_none:"—" }}</dd>
+    <dt>Token / 错误码</dt><dd>{{ item.tokens|default_if_none:"—" }} / {{ item.error_code|default:"—" }}</dd>
+    {% for key,value in item.metrics.items %}<dt>{{ key }}</dt><dd>{{ value }}</dd>{% endfor %}
+  </dl>
+</section>
+{% endfor %}
+<p><a href="{% url 'admin:accounts_archiverequest_changelist' %}?session={{ record.interview_session_id }}">按此场次查询</a></p>
+{% endblock %}

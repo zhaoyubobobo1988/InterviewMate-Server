@@ -1,2 +1,3 @@
 psycopg[binary]==3.2.10
 psycopg-pool==3.2.6
+boto3==1.40.54

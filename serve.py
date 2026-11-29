@@ -28,9 +28,17 @@ def stop(children: list[subprocess.Popen]) -> None:
 def main() -> int:
     uvicorn = [sys.executable, "-m", "uvicorn"]
     listen = ["--host", "127.0.0.1", "--workers", "1", "--no-access-log"]
-    asr_env = dict(os.environ)
-    for name in ("AI_API_KEY", "AI_API_BASE_URL", "AI_MODEL"):
-        asr_env.pop(name, None)
+    django_env = dict(os.environ)
+    for name in ("AI_API_KEY", "AI_API_BASE_URL", "AI_MODEL", "IM_AI_AUTH_DATABASE_URL", "IM_ARCHIVE_DATABASE_URL"):
+        django_env.pop(name, None)
+    ai_env = dict(os.environ)
+    reader_url = ai_env.pop("IM_AI_AUTH_DATABASE_URL", None)
+    if reader_url:
+        ai_env["IM_ACCOUNTS_DATABASE_URL"] = reader_url
+    elif ai_env.get("IM_ACCOUNTS_DATABASE_URL") and ai_env.get("IM_ARCHIVE_DATABASE_URL"):
+        raise RuntimeError("Set IM_AI_AUTH_DATABASE_URL to a read-only account when enabling campus archives")
+    ai_env.pop("IM_DJANGO_SECRET_KEY", None)
+    asr_env = {key: value for key, value in ai_env.items() if key not in ("AI_API_KEY", "AI_API_BASE_URL", "AI_MODEL")}
     nginx_conf = str(Path(__file__).with_name("nginx.conf").resolve())
     shutdown = Event()
     for signum in (signal.SIGTERM, signal.SIGINT):
@@ -38,20 +46,23 @@ def main() -> int:
 
     children = []
     try:
-        ContextStore(Path(os.environ.get("ANSWER_CONTEXT_DB", "data/answer-context.sqlite3")))
+        if not os.environ.get("IM_ACCOUNTS_DATABASE_URL") or os.environ.get("RAG_INTERNAL_URL"):
+            ContextStore(Path(os.environ.get("ANSWER_CONTEXT_DB", "data/answer-context.sqlite3")))
         children.append(subprocess.Popen([*uvicorn, "app:app", "--port", "8001", "--ws-max-size", "32768", *listen], env=asr_env))
         for port in range(9100, 9104):
-            children.append(subprocess.Popen([*uvicorn, "answer_worker:app", "--port", str(port), *listen]))
+            children.append(subprocess.Popen([*uvicorn, "answer_worker:app", "--port", str(port), *listen], env=ai_env))
         routes = Path("/tmp/interviewmate-business.d/routes.conf")
         if os.environ.get("IM_ACCOUNTS_DATABASE_URL"):
             routes.parent.mkdir(exist_ok=True)
             shutil.copyfile(Path(__file__).with_name("nginx.business.conf"), routes)
             children.append(subprocess.Popen(
-                [*uvicorn, "accounts.service:create_app", "--factory", "--port", "9200", *listen], env=asr_env,
+                [*uvicorn, "accounts.service:create_app", "--factory", "--port", "9200", *listen], env=django_env,
             ))
         else:
             routes.unlink(missing_ok=True)
-        children.append(subprocess.Popen(["nginx", "-c", nginx_conf], env=asr_env))
+        router_env = {key: value for key, value in os.environ.items()
+                      if not key.startswith(("IM_", "ASR_", "AI_", "RAG_"))}
+        children.append(subprocess.Popen(["nginx", "-c", nginx_conf], env=router_env))
         while not shutdown.wait(0.2):
             for child in children:
                 status = child.poll()

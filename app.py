@@ -7,6 +7,7 @@ from collections import Counter
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Literal
+from uuid import uuid4
 
 import numpy as np
 import soundfile as sf
@@ -15,8 +16,9 @@ from pydantic import BaseModel, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.websockets import WebSocketState
 
+from accounts.archive_capture import begin_capture
 from api_common import (
-    ClientGone, MAX_UPLOAD_BYTES, MODEL_ID, TraceId, authenticate, authenticate_interview,
+    ClientGone, InterviewAuthorization, MAX_UPLOAD_BYTES, MODEL_ID, TraceId, authenticate, authenticate_interview,
     configure_account_auth, configure_auth, while_connected,
 )
 from scheduler import ContinuousScheduler, Limits, Scheduler
@@ -56,6 +58,7 @@ def load_model():
 async def lifespan(application):
     configure_auth(application)
     words = [line.strip() for line in Path(os.environ["HOTWORDS_FILE"]).read_text(encoding="utf-8").splitlines() if line.strip()]
+    application.state.hotwords = words
     application.state.context = "The following words may appear in the audio: " + ", ".join(words)
     application.state.hotword_count = len(words)
     application.state.limits = Limits.from_env()
@@ -96,23 +99,30 @@ async def lifespan(application):
 app = FastAPI(title="Qwen3-ASR local service", lifespan=lifespan)
 
 
-async def _submit_audio(file, user_id, context, started_at):
+async def _submit_audio(file, user_id, context, started_at, archive):
     scheduler = app.state.scheduler
     job = None
+    queued_at = None
     try:
         try:
             if not file.size or file.size > MAX_UPLOAD_BYTES:
                 raise HTTPException(400, "WAV must be nonempty and at most 15 MiB")
             # Keep uploads backed by temporary files while waiting for capacity.
-            await run_in_threadpool(file.file.rollover)
+            if archive is None or archive.audio_file is None:
+                await run_in_threadpool(file.file.rollover)
             with sf.SoundFile(file.file) as audio:
                 if audio.format not in ("WAV", "WAVEX") or audio.subtype != "PCM_16":
                     raise HTTPException(400, "Expected 16-bit PCM WAV")
+                if archive is not None:
+                    archive.event["duration_ms"] = round(audio.frames * 1000 / audio.samplerate)
                 if audio.samplerate != 16000 or audio.channels != 1 or not 0 < audio.frames <= 16000 * MAX_AUDIO_SECONDS:
                     raise HTTPException(400, "Expected 16 kHz mono WAV, duration at most 300 seconds")
+                queued_at = time.perf_counter()
                 job = await scheduler.enqueue(
                     user_id, audio.frames / 16000, lambda: audio.read(dtype="float32"), context, started_at
                 )
+                if archive is not None:
+                    archive.event["request_id"] = job.request_id
         finally:
             await file.close()
         return await asyncio.shield(job.future)
@@ -122,12 +132,16 @@ async def _submit_audio(file, user_id, context, started_at):
         if job is not None:
             scheduler.cancel(job)
         raise
+    finally:
+        if archive is not None and queued_at is not None:
+            wait = job.queue_ms if job is not None and job.queue_ms else (time.perf_counter() - queued_at) * 1000
+            archive.event["metrics"]["queue_ms"] = round(wait)
 
 
-async def _transcribe_upload(request, file, user_id, context, started_at):
+async def _transcribe_upload(request, file, user_id, context, started_at, archive):
     try:
         return await while_connected(
-            _submit_audio(file, user_id, context, started_at), request.receive, "http.disconnect"
+            _submit_audio(file, user_id, context, started_at, archive), request.receive, "http.disconnect"
         )
     except ClientGone as error:
         raise HTTPException(499, "Client disconnected") from error
@@ -251,31 +265,53 @@ async def transcribe(
     response_format: Annotated[str, Form(max_length=20)] = "json",
     prompt: Annotated[str, Form(max_length=4000)] = "",
     question_id: Annotated[str | None, Form(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")] = None,
+    source: Annotated[Literal["microphone", "system", "file"] | None, Form()] = None,
 ):
     start = time.perf_counter()
-    if model != MODEL_ID:
-        raise HTTPException(400, "Unsupported model")
-    if response_format != "json":
-        raise HTTPException(400, "Only response_format=json is supported")
     context = app.state.context
     if prompt.strip():
         context += "\n" + prompt.strip()
-
-    cutoff = asyncio.timeout_at(getattr(request.state, "interview_deadline", None))
+    context_hash = hashlib.sha256(context.encode()).hexdigest()
+    archive = begin_capture(
+        request, user_id, "asr", question_id, uuid4().hex, model=MODEL_ID, source=source,
+        audio_bytes=file.size, wav_size=file.size if file.size and file.size <= MAX_UPLOAD_BYTES else 0,
+    )
     try:
-        async with cutoff:
-            response = await _transcribe_upload(request, file, user_id, context, start)
-    except TimeoutError as error:
-        if not cutoff.expired():
-            raise
-        raise HTTPException(409, {"code": "balance_exhausted", "message": "本场时长用完"}) from error
-    if hasattr(request.state, "interview_deadline"):
-        await authenticate_interview(request)
-    result = response.pop("result")
+        if archive is not None:
+            word_list = {"server": app.state.hotwords}
+            prefix = "The following words may appear in the audio:"
+            if prompt.startswith(prefix):
+                word_list["client"] = [word.strip() for word in prompt[len(prefix):].split(",") if word.strip()]
+            archive.event["metrics"]["hotwords"] = word_list
+            archive.event["metrics"]["context_sha256"] = context_hash
+            await archive.retain_upload(file)
+        if model != MODEL_ID:
+            raise HTTPException(400, "Unsupported model")
+        if response_format != "json":
+            raise HTTPException(400, "Only response_format=json is supported")
+        operation = _transcribe_upload(request, file, user_id, context, start, archive)
+        if hasattr(request.state, "interview_deadline"):
+            grant = InterviewAuthorization(request, authenticate_interview)
+            response = await grant.wait(operation)
+        else:
+            response = await operation
+        result = response.pop("result")
+        if archive is not None:
+            archive.event["transcript"] = result.text
+            archive.event["metrics"].update(inference_ms=response["inference_ms"], queue_ms=response["queue_ms"])
+        if hasattr(request.state, "interview_deadline"):
+            await authenticate_interview(request)
+    except BaseException as error:
+        if archive is not None:
+            archive.finish(error)
+        raise
+    if archive is not None:
+        archive.event.update(status="success", error_code=None)
+        archive.finish()
     return {
         "text": result.text,
         "language": result.language,
         "question_id": question_id,
         **response,
-        "context_sha256": hashlib.sha256(context.encode()).hexdigest(),
+        "context_sha256": context_hash,
     }

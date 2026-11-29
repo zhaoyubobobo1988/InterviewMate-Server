@@ -17,7 +17,7 @@ from collections import Counter
 from contextlib import closing
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, AsyncIterator, Literal, Optional, Sequence
+from typing import Any, AsyncIterator, Callable, Literal, Optional, Sequence
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
@@ -139,23 +139,33 @@ class Knowledge(BaseModel):
     chunks: list[KnowledgeChunk] = Field(max_length=MAX_CHUNKS)
 
 
-class AnswerContextRequest(BaseModel):
+class AnswerSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     systemPrompt: str = Field(max_length=MAX_SYSTEM_PROMPT)
     styleName: str = Field(max_length=MAX_STYLE_NAME)
+
+
+class AnswerContextRequest(AnswerSettings):
     knowledge: Knowledge
 
 
-class AnswerRequest(BaseModel):
+class QuestionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     question: str = Field(min_length=1, max_length=MAX_QUESTION)
-    contextId: str = Field(min_length=1, max_length=128)
     question_id: TraceId | None = None
     request_id: TraceId | None = None
-    knowledge_mode: Literal["local", "server"] = "local"
     trace_timings: bool = False
+
+
+class AnswerRequest(QuestionRequest):
+    contextId: str = Field(min_length=1, max_length=128)
+    knowledge_mode: Literal["local", "server"] = "local"
+
+
+class CampusAnswerRequest(QuestionRequest):
+    settings: AnswerSettings
 
 
 # --------------------------------------------------------------------------- #
@@ -181,14 +191,14 @@ def _tokenized(title: str, text: str) -> tuple[tuple[str, ...], tuple[tuple[str,
 
 @dataclass(frozen=True)
 class AnswerContext:
-    context_id: str
+    context_id: str | None
     user_id: str
     system_prompt: str
     style_name: str
-    knowledge_enabled: bool
-    knowledge_strict: bool
-    top_k: int
-    chunks: tuple[StoredChunk, ...]
+    knowledge_enabled: bool = False
+    knowledge_strict: bool = False
+    top_k: int = 5
+    chunks: tuple[StoredChunk, ...] = ()
 
     @classmethod
     def build(cls, user_id: str, payload: AnswerContextRequest) -> "AnswerContext":
@@ -380,15 +390,17 @@ class AnswerService:
             await self._client.aclose()
             self._client = None
 
-    def iter_deltas(self, messages: Sequence[dict[str, str]]) -> AsyncIterator[str]:
+    def iter_deltas(self, messages: Sequence[dict[str, str]], on_usage=None) -> AsyncIterator[str]:
         return self.iter_completion({
             "model": self.model,
             "messages": list(messages),
             "stream": True,
             "thinking": {"type": "disabled"},
-        })
+        }, on_usage)
 
-    async def iter_completion(self, payload: dict[str, Any]) -> AsyncIterator[str]:
+    async def iter_completion(
+        self, payload: dict[str, Any], on_usage: Callable[[dict], None] | None = None,
+    ) -> AsyncIterator[str]:
         """Read an OpenAI-compatible stream without retrying or buffering the full answer."""
         if self._client is None:
             raise UpstreamError("ai_unavailable", "AI 服务未配置")
@@ -419,6 +431,8 @@ class AnswerService:
                         raise UpstreamError("ai_bad_event", "上游流式数据格式错误")
                     if event.get("error"):
                         raise UpstreamError("ai_upstream_error", "上游返回错误")
+                    if on_usage is not None and isinstance(event.get("usage"), dict):
+                        on_usage(event["usage"])
                     choices = event.get("choices") or []
                     if not choices:
                         continue

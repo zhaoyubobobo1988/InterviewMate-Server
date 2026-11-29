@@ -22,10 +22,10 @@ def migrate(database_url):
                 applied_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
         """)
-        for version in ("001_accounts", "002_membership", "003_interviews", "004_campus_login", "005_campus_minute_only"):
+        for migration in sorted(Path(__file__).parent.glob("[0-9][0-9][0-9]_*.sql")):
+            version = migration.stem
             if db.execute("SELECT 1 FROM interviewmate.account_migrations WHERE version = %s", (version,)).fetchone():
                 continue
-            migration = Path(__file__).with_name(f"{version}.sql")
             db.execute(migration.read_text(encoding="utf-8"), prepare=False)
             db.execute("INSERT INTO interviewmate.account_migrations (version) VALUES (%s)", (version,))
 

@@ -11,6 +11,8 @@ from psycopg_pool import PoolTimeout
 from starlette.applications import Starlette
 from starlette.routing import Mount
 
+from .archive_cleanup import sweep_archive_objects
+from .archive_sink import audio_storage
 from .store import open_store
 
 
@@ -34,12 +36,24 @@ def create_app(database_url=None, *, clock=None):
     async def lifespan(application):
         async with open_store(database_url or os.environ["IM_ACCOUNTS_DATABASE_URL"], clock=clock) as store:
             application.state.accounts = store
-            sweeper = asyncio.create_task(sweep_disconnected(store))
+            tasks = [asyncio.create_task(sweep_disconnected(store))]
+            audio = None
             try:
+                try:
+                    audio = audio_storage()
+                except (KeyError, ValueError) as error:
+                    logger.error("Archive object storage configuration is incomplete (%s)", type(error).__name__)
+                application.state.archive_audio = audio
+                if audio:
+                    tasks.append(asyncio.create_task(sweep_archive_objects(store.pool, audio)))
                 yield
             finally:
-                sweeper.cancel()
-                with suppress(asyncio.CancelledError):
-                    await sweeper
+                for task in tasks:
+                    task.cancel()
+                for task in tasks:
+                    with suppress(asyncio.CancelledError):
+                        await task
+                if audio:
+                    audio[0].close()
 
     return Starlette(routes=[Mount("/", app=django_app)], lifespan=lifespan)

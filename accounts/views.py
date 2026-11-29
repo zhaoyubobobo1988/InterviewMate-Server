@@ -30,6 +30,12 @@ class Login(Registration):
     device_name: Annotated[str, Field(min_length=1, max_length=128)]
 
 
+class PasswordChange(Payload):
+    old_password: Annotated[str, Field(min_length=1, max_length=1024)]
+    new_password: str
+    confirm_password: str
+
+
 class StartInterview(Payload):
     start_request_id: UUID
 
@@ -103,8 +109,19 @@ async def login(request, store):
     if user is None:
         raise AccountError("invalid_credentials", 401)
     return JsonResponse(await store.sign_in_user(
-        user.pk, device_credential=details.device_credential, device_name=details.device_name,
+        user.pk, verified_password_hash=user.password,
+        device_credential=details.device_credential, device_name=details.device_name,
     ))
+
+
+@api("POST")
+async def change_password(request, store):
+    details = payload(request, PasswordChange)
+    try:
+        await store.change_password(token(request), **details.model_dump())
+    except DjangoValidationError as error:
+        return JsonResponse({"detail": {"code": "invalid_new_password", "messages": error.messages}}, status=422)
+    return HttpResponse(status=204)
 
 
 @api("GET")
