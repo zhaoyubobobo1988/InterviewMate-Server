@@ -60,15 +60,15 @@ def token(request):
     return credential
 
 
-def api(method):
+def api(*methods):
     def decorate(view):
         # These endpoints authenticate with an explicit bearer header. Admin
         # uses its separate session cookie and Django's CSRF middleware.
         @csrf_exempt
         @wraps(view)
         async def endpoint(request, *args, **kwargs):
-            if request.method != method:
-                return HttpResponseNotAllowed([method])
+            if request.method not in methods:
+                return HttpResponseNotAllowed(methods)
             store = request.scope["app"].state.accounts
             try:
                 response = await view(request, store, *args, **kwargs)

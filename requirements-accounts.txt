@@ -3,3 +3,4 @@ pydantic>=2.11,<3
 starlette>=0.45,<1
 uvicorn==0.34.2
 -r requirements-accounts-db.txt
+celery[redis]==5.5.3

@@ -94,12 +94,18 @@ async def setup(client, owner):
     await upload(client, owner, "broken-revision.docx", b"not a zip", original["document_id"])
     failed = await wait_documents(client, owner, "failed")
     assert failed["active_revision_id"] == original["revision_id"]
+    unavailable = await client.post("/internal/retrieve", headers=headers(owner),
+                                    json={"question": "pgvector 租户过滤", "request_id": f"{owner}-failed"})
+    unavailable.raise_for_status()
+    assert unavailable.json()["reason"] == "index_unavailable"
+    repaired = await upload(client, owner, "synthetic-interview-corpus.docx", corpus(), original["document_id"])
+    await wait_documents(client, owner, "ready")
     response = await client.post("/internal/retrieve", headers=headers(owner),
                                  json={"question": "怎么做 pgvector 租户过滤？", "request_id": f"{owner}-warmup"})
     response.raise_for_status()
     result = response.json()
     assert "reranker_request" in result["timings_ms"]
-    assert any(source["revision_id"] == original["revision_id"] for source in result["sources"])
+    assert any(source["revision_id"] == repaired["revision_id"] for source in result["sources"])
     return {"tenant": owner, "chunks": ready["chunk_count"], "cross_tenant_empty": True,
             "failed_revision_preserved": True, "warmup": result["timings_ms"]}
 

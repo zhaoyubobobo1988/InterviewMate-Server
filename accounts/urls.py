@@ -1,7 +1,7 @@
 from django.contrib import admin
 from django.urls import path
 
-from . import views
+from . import knowledge, views
 
 
 urlpatterns = [
@@ -15,6 +15,8 @@ urlpatterns = [
     path("v1/account/logout", views.logout),
     path("v1/account/balance", views.balance),
     path("v1/account/ledger", views.ledger),
+    path("v1/knowledge/documents", knowledge.documents),
+    path("v1/knowledge/documents/<uuid:document_id>", knowledge.delete),
     path("v1/interviews/start", views.start_interview),
     path("v1/interviews/<uuid:interview_id>", views.interview),
     path("v1/interviews/<uuid:interview_id>/heartbeat", views.heartbeat),

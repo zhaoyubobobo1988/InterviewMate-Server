@@ -21,3 +21,20 @@ services:
     depends_on: [rag]
     cpus: 10
     mem_limit: 1g
+  campus-document-worker:
+    profiles: [campus]
+    build:
+      context: .
+      dockerfile: Dockerfile.rag
+      target: document-worker
+    image: interviewmate-rag-document-worker:v1
+    command: ["celery", "-A", "rag.tasks", "worker", "--concurrency=1", "--loglevel=INFO"]
+    env_file: ${IM_RAG_WORKER_ENV_FILE:-.env.rag-campus-worker}
+    environment:
+      RAG_UPLOAD_DIR: /data/knowledge-spool
+    volumes:
+      - ${IM_RAG_SPOOL_DIR:-./data/knowledge-spool}:/data/knowledge-spool
+    network_mode: host
+    depends_on: [rag]
+    cpus: 10
+    mem_limit: 1g

@@ -38,7 +38,14 @@ def create_app(database_url=None, *, clock=None):
             application.state.accounts = store
             tasks = [asyncio.create_task(sweep_disconnected(store))]
             audio = None
+            knowledge = None
             try:
+                if os.environ.get("RAG_UPLOAD_DIR"):
+                    from .knowledge import CampusKnowledge
+
+                    knowledge = CampusKnowledge(store.pool)
+                    tasks.append(asyncio.create_task(knowledge.deliver()))
+                application.state.knowledge = knowledge
                 try:
                     audio = audio_storage()
                 except (KeyError, ValueError) as error:
@@ -55,5 +62,8 @@ def create_app(database_url=None, *, clock=None):
                         await task
                 if audio:
                     audio[0].close()
+                if knowledge:
+                    knowledge.broker.close()
+                    knowledge.objects.client.close()
 
     return Starlette(routes=[Mount("/", app=django_app)], lifespan=lifespan)

@@ -19,15 +19,10 @@ from api_common import ClientGone, while_connected
 
 from .models import DocumentBatch, DocumentKind, ModelUnavailable, PoolingModels, RagQuery, TOP_CANDIDATES
 from .scheduler import QueueFull, RagScheduler
-from .storage import DocumentConflict, DocumentMissing, KnowledgeStore, MAX_FILE_BYTES, ObjectStore
+from .storage import CONTENT_TYPES, DocumentConflict, DocumentMissing, KnowledgeStore, MAX_FILE_BYTES, ObjectStore
 from . import lexical
 
 logger = logging.getLogger(__name__)
-CONTENT_TYPES = {
-    "pdf": "application/pdf",
-    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    "md": "text/markdown",
-}
 
 
 async def authorize(request: Request, authorization: Annotated[str, Header()] = ""):
@@ -106,7 +101,7 @@ async def lifespan(application: FastAPI):
         raise ValueError("RAG_INTERNAL_TOKEN must not be empty")
     application.state.authorization = f"Bearer {token}".encode()
     store = KnowledgeStore.from_env()
-    application.state.objects = ObjectStore()
+    application.state.objects = None if os.environ.get("RAG_READ_ONLY") == "1" else ObjectStore()
     scheduler = RagScheduler(
         capacity=int(os.environ.get("RAG_REALTIME_CAPACITY", "1600")),
         pipelines=int(os.environ.get("RAG_PIPELINES", "32")),
@@ -144,6 +139,9 @@ async def upload_document(
     kind: Annotated[DocumentKind, Form()] = "reference",
     document_id: Annotated[UUID | None, Form()] = None,
 ):
+    if request.app.state.objects is None:
+        await file.close()
+        raise HTTPException(405, {"code": "documents_managed_by_django"}, headers={"Allow": "GET"})
     filename = PurePosixPath((file.filename or "").replace("\\", "/")).name
     file_type = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
     try:

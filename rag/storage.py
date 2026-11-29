@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+from contextlib import nullcontext
 from pathlib import Path
 from uuid import uuid4
 
@@ -12,7 +13,6 @@ from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
 from . import lexical
-from .models import TOP_CANDIDATES
 from .scheduler import QueueFull
 
 SCHEMA = "interviewmate_rag"
@@ -30,15 +30,23 @@ WHERE c.user_id = %s
 MAX_FILE_BYTES = 15 * 1024 * 1024
 MAX_ATTEMPTS = 3
 LEASE_SECONDS = 180
+CONTENT_TYPES = {
+    "pdf": "application/pdf",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "md": "text/markdown",
+}
 
 DOCUMENT_LIST = """
 SELECT d.document_id, d.active_revision_id, r.revision_id, r.filename,
-       r.kind, r.index_status, r.chunk_count, r.error_code
+       r.kind, r.index_status, r.chunk_count, r.error_code, r.embedding_model_version
 FROM interviewmate_rag.knowledge_documents d
 JOIN interviewmate_rag.knowledge_revisions r
   ON (r.user_id, r.document_id, r.revision_id) = (d.user_id, d.document_id, d.latest_revision_id)
 WHERE d.user_id = %s
 """
+
+READY_REVISION = """index_status = 'ready' AND embedding_model_version = %s
+                    AND active_revision_id = revision_id"""
 
 
 class DocumentConflict(Exception):
@@ -49,6 +57,10 @@ class DocumentMissing(Exception):
     pass
 
 
+class DocumentQuotaExceeded(Exception):
+    pass
+
+
 class KnowledgeStore:
     def __init__(self, pool: AsyncConnectionPool, model_version: str, document_capacity: int):
         self.pool = pool
@@ -56,15 +68,18 @@ class KnowledgeStore:
         self.document_capacity = document_capacity
 
     @classmethod
+    def configured(cls, pool):
+        return cls(pool, f"Qwen/Qwen3-Embedding-4B@{os.environ['RAG_EMBEDDING_REVISION']}:2560:l2:v1",
+                   int(os.environ.get("RAG_DOCUMENT_CAPACITY", "128")))
+
+    @classmethod
     def from_env(cls):
-        return cls(
+        return cls.configured(
             AsyncConnectionPool(
                 os.environ["RAG_DATABASE_URL"], open=False, min_size=1,
                 max_size=int(os.environ.get("RAG_DB_CONNECTIONS", "8")),
                 kwargs={"row_factory": dict_row},
-            ),
-            f"Qwen/Qwen3-Embedding-4B@{os.environ['RAG_EMBEDDING_REVISION']}:2560:l2:v1",
-            int(os.environ.get("RAG_DOCUMENT_CAPACITY", "128")),
+            )
         )
 
     async def documents(self, user_id):
@@ -75,17 +90,26 @@ class KnowledgeStore:
 
     async def has_ready(self, user_id):
         async with self.pool.connection() as conn:
-            row = await (await conn.execute("""
-                SELECT EXISTS (
-                    SELECT 1 FROM interviewmate_rag.knowledge_documents d
-                    JOIN interviewmate_rag.knowledge_revisions r
-                      ON (r.user_id, r.document_id, r.revision_id) = (d.user_id, d.document_id, d.active_revision_id)
-                    WHERE d.user_id = %s AND r.index_status = 'ready' AND r.embedding_model_version = %s
-                ) AS ready
-            """, (user_id, self.model_version))).fetchone()
+            row = await (await conn.execute(f"""
+                SELECT coalesce(bool_and(({READY_REVISION}) IS TRUE), false) AS ready
+                FROM ({DOCUMENT_LIST}) docs
+            """, (self.model_version, user_id))).fetchone()
         return row["ready"]
 
+    async def library(self, user_id):
+        async with self.pool.connection() as conn:
+            docs = await (await conn.execute(f"""
+                SELECT docs.*, bool_and(({READY_REVISION}) IS TRUE) OVER () AS library_ready
+                FROM ({DOCUMENT_LIST} ORDER BY d.created_at DESC, d.document_id) docs
+            """, (self.model_version, user_id))).fetchall()
+        ready = docs[0]["library_ready"] if docs else False
+        for doc in docs:
+            del doc["library_ready"]
+        return {"ready": ready, "documents": docs}
+
     async def nearest(self, user_id, embedding):
+        from .models import TOP_CANDIDATES
+
         async with self.pool.connection() as conn:
             return await (await conn.execute(
                 NEAREST, (user_id, self.model_version, json.dumps(embedding, separators=(",", ":")), TOP_CANDIDATES)
@@ -134,17 +158,27 @@ class KnowledgeStore:
                    json.dumps(term_counts, ensure_ascii=False), token_length,
                    json.dumps(vector, separators=(",", ":")), self.model_version, index)
 
-    async def register(self, user_id, filename, kind, file_type, object_key, document_id, revision_id, replace):
-        async with self.pool.connection() as conn:
-            # Serialize queue admission only. Parse and object/model I/O run outside this transaction.
+    async def check_admission(self, conn, user_id, document_id, replace, user_limit, *, lock=False):
+        if replace:
+            query = DOCUMENT_LIST + " AND d.document_id = %s" + (" FOR UPDATE OF d" if lock else "")
+            row = await (await conn.execute(query, (user_id, document_id))).fetchone()
+            if row is None:
+                raise DocumentMissing
+            if row["index_status"] in {"queued", "processing"}:
+                raise DocumentConflict
+        elif user_limit is not None:
+            row = await (await conn.execute(
+                "SELECT count(*) AS n FROM interviewmate_rag.knowledge_documents WHERE user_id = %s", (user_id,)
+            )).fetchone()
+            if row["n"] >= user_limit:
+                raise DocumentQuotaExceeded
+
+    async def register(self, user_id, filename, kind, file_type, object_key, document_id, revision_id, replace,
+                       *, local_upload=False, user_limit=None, connection=None):
+        async with (self.pool.connection() if connection is None else nullcontext(connection)) as conn:
+            # Recheck under the admission lock: another upload or deletion may have committed during storage I/O.
             await conn.execute("SELECT pg_advisory_xact_lock(hashtext('interviewmate_rag_ingest_admission'))")
-            if replace:
-                row = await (await conn.execute(DOCUMENT_LIST + " AND d.document_id = %s FOR UPDATE OF d",
-                                                 (user_id, document_id))).fetchone()
-                if row is None:
-                    raise DocumentMissing
-                if row["index_status"] in {"queued", "processing"}:
-                    raise DocumentConflict
+            await self.check_admission(conn, user_id, document_id, replace, user_limit, lock=True)
             counts = await (await conn.execute("""
                 SELECT count(*) AS pending FROM interviewmate_rag.knowledge_revisions
                 WHERE index_status IN ('queued', 'processing')
@@ -163,35 +197,62 @@ class KnowledgeStore:
                 """, (user_id, document_id, revision_id))
             await conn.execute("""
                 INSERT INTO interviewmate_rag.knowledge_revisions
-                    (user_id, document_id, revision_id, filename, object_key, kind, file_type, index_status)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, 'queued')
-            """, (user_id, document_id, revision_id, filename, object_key, kind, file_type))
+                    (user_id, document_id, revision_id, filename, object_key, kind, file_type, index_status, local_upload)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, 'queued', %s)
+            """, (user_id, document_id, revision_id, filename, object_key, kind, file_type, local_upload))
             return await (await conn.execute(DOCUMENT_LIST + " AND d.document_id = %s",
                                              (user_id, document_id))).fetchone()
 
-    async def claim(self):
+    async def delete_document(self, user_id, document_id):
+        key = (user_id, document_id)
         async with self.pool.connection() as conn:
+            doc = await (await conn.execute("""
+                SELECT 1 FROM interviewmate_rag.knowledge_documents
+                WHERE (user_id, document_id) = (%s, %s) FOR UPDATE
+            """, key)).fetchone()
+            if not doc:
+                raise DocumentMissing
             await conn.execute("""
-                UPDATE interviewmate_rag.knowledge_revisions
-                SET index_status = 'failed', claim_token = NULL, lease_until = NULL, error_code = 'worker_interrupted'
-                WHERE index_status = 'processing' AND lease_until <= now() AND attempt >= %s
-            """, (MAX_ATTEMPTS,))
-            return await (await conn.execute("""
+                SELECT revision_id FROM interviewmate_rag.knowledge_revisions
+                WHERE (user_id, document_id) = (%s, %s) FOR UPDATE
+            """, key)
+            await conn.execute("""
+                INSERT INTO interviewmate_rag.file_cleanup (revision_id, object_key, delete_object)
+                SELECT revision_id, object_key, true FROM interviewmate_rag.knowledge_revisions
+                WHERE (user_id, document_id) = (%s, %s)
+                ON CONFLICT (revision_id) DO UPDATE SET delete_object = true, available_at = now()
+            """, key)
+            for table in ("knowledge_chunks", "knowledge_revisions", "knowledge_documents"):
+                await conn.execute(f"DELETE FROM {SCHEMA}.{table} WHERE (user_id, document_id) = (%s, %s)", key)
+
+    async def claim(self, identity=None):
+        async with self.pool.connection() as conn:
+            if identity is None:
+                await conn.execute("""
+                    UPDATE interviewmate_rag.knowledge_revisions
+                    SET index_status = 'failed', claim_token = NULL, lease_until = NULL, error_code = 'worker_interrupted'
+                    WHERE NOT local_upload AND index_status = 'processing' AND lease_until <= now() AND attempt >= %s
+                """, (MAX_ATTEMPTS,))
+            scope = "local_upload AND (user_id, document_id, revision_id) = (%s, %s, %s)" if identity else "NOT local_upload"
+            # A Celery delivery may arrive while its dispatcher still holds this row.
+            lock = "FOR UPDATE" if identity else "FOR UPDATE SKIP LOCKED"
+            return await (await conn.execute(f"""
                 WITH job AS (
                     SELECT user_id, document_id, revision_id
                     FROM interviewmate_rag.knowledge_revisions
-                    WHERE (index_status = 'queued' AND available_at <= now())
-                       OR (index_status = 'processing' AND lease_until <= now() AND attempt < %s)
+                    WHERE {scope} AND ((index_status = 'queued' AND available_at <= now())
+                       OR (index_status = 'processing' AND lease_until <= now() AND attempt < %s))
                     ORDER BY available_at, created_at, revision_id
-                    LIMIT 1 FOR UPDATE SKIP LOCKED
+                    LIMIT 1 {lock}
                 )
                 UPDATE interviewmate_rag.knowledge_revisions r
                 SET index_status = 'processing', attempt = r.attempt + 1, claim_token = %s,
                     lease_until = now() + make_interval(secs => %s), error_code = NULL
                 FROM job
                 WHERE (r.user_id, r.document_id, r.revision_id) = (job.user_id, job.document_id, job.revision_id)
-                RETURNING r.user_id, r.document_id, r.revision_id, r.object_key, r.file_type, r.attempt, r.claim_token
-            """, (MAX_ATTEMPTS, uuid4(), LEASE_SECONDS))).fetchone()
+                RETURNING r.user_id, r.document_id, r.revision_id, r.object_key, r.filename, r.file_type,
+                          r.attempt, r.claim_token, r.local_upload
+            """, (*(identity or ()), MAX_ATTEMPTS, uuid4(), LEASE_SECONDS))).fetchone()
 
     @staticmethod
     def claimed_key(job):
@@ -211,6 +272,13 @@ class KnowledgeStore:
             raise ValueError("Cannot publish an incomplete revision")
         key = self.claimed_key(job)
         async with self.pool.connection() as conn:
+            # Admission, deletion and publishing take the document lock first.
+            current = await (await conn.execute("""
+                SELECT 1 FROM interviewmate_rag.knowledge_documents
+                WHERE (user_id, document_id, latest_revision_id) = (%s, %s, %s) FOR UPDATE
+            """, key[:3])).fetchone()
+            if not current:
+                return False
             claimed = await (await conn.execute("""
                 SELECT 1 FROM interviewmate_rag.knowledge_revisions
                 WHERE (user_id, document_id, revision_id, claim_token) = (%s, %s, %s, %s)
@@ -236,18 +304,28 @@ class KnowledgeStore:
                 UPDATE interviewmate_rag.knowledge_documents SET active_revision_id = %s
                 WHERE (user_id, document_id, latest_revision_id) = (%s, %s, %s)
             """, (key[2], *key[:3]))
+            if job.get("local_upload"):
+                await conn.execute("""
+                    INSERT INTO interviewmate_rag.file_cleanup (revision_id, object_key, delete_object)
+                    VALUES (%s, %s, false) ON CONFLICT DO NOTHING
+                """, (job["revision_id"], job["object_key"]))
             return True
 
     async def fail(self, job, code, *, retry):
         can_retry = retry and job["attempt"] < MAX_ATTEMPTS
         async with self.pool.connection() as conn:
-            await conn.execute("""
+            updated = await conn.execute("""
                 UPDATE interviewmate_rag.knowledge_revisions
                 SET index_status = %s, error_code = %s, available_at = now() + make_interval(secs => %s),
-                    claim_token = NULL, lease_until = NULL
+                    claim_token = NULL, lease_until = NULL, broker_sent_at = NULL
                 WHERE (user_id, document_id, revision_id, claim_token) = (%s, %s, %s, %s)
                   AND index_status = 'processing'
             """, ("queued" if can_retry else "failed", code, 5 * job["attempt"], *self.claimed_key(job)))
+            if updated.rowcount and not can_retry and job.get("local_upload"):
+                await conn.execute("""
+                    INSERT INTO interviewmate_rag.file_cleanup (revision_id, object_key, delete_object)
+                    VALUES (%s, %s, false) ON CONFLICT DO NOTHING
+                """, (job["revision_id"], job["object_key"]))
 
 
 class ObjectStore:

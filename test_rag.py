@@ -271,6 +271,7 @@ def test_postgresql_revision_and_tenant_isolation():
             assert job["revision_id"] == replacement
             await store.fail(job, "invalid_document", retry=False)
             assert (await store.documents(owner))[0]["index_status"] == "failed"
+            assert not await store.has_ready(owner)
             assert (await store.nearest(owner, vector))[0]["revision_id"] == revision
 
     run(scenario())

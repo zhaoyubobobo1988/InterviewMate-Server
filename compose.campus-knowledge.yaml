@@ -1,0 +1,7 @@
+# Optional overlay for the combined launcher. Use the same host directory as campus-document-worker.
+services:
+  asr:
+    environment:
+      RAG_UPLOAD_DIR: /data/knowledge-spool
+    volumes:
+      - ${IM_RAG_SPOOL_DIR:?set the worker shared spool directory}:/data/knowledge-spool

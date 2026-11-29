@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import os
+from pathlib import Path
 
 import httpx
 
@@ -18,10 +19,16 @@ class ClaimLost(Exception):
 
 
 async def index(job, store, objects, http):
-    data = await objects.get(job["object_key"])
+    if job.get("local_upload"):
+        path = Path(os.environ["RAG_UPLOAD_DIR"]) / str(job["revision_id"])
+        data = await asyncio.to_thread(path.read_bytes)
+    else:
+        data = await objects.get(job["object_key"])
     chunks = await asyncio.to_thread(extract, data, job["file_type"])
     vectors = []
     for offset in range(0, len(chunks), EMBED_BATCH):
+        if job.get("local_upload") and not await store.renew(job):
+            raise ClaimLost
         batch = [content for _, content in chunks[offset:offset + EMBED_BATCH]]
         response = await http.post("/internal/embed-documents", json={"texts": batch})
         response.raise_for_status()
@@ -54,29 +61,37 @@ async def index_with_lease(job, store, objects, http):
         await asyncio.gather(work, lease, return_exceptions=True)
 
 
-async def run():
-    store = KnowledgeStore.from_env()
-    objects = ObjectStore()
-    async with store.pool, httpx.AsyncClient(
+def embedding_client():
+    return httpx.AsyncClient(
         base_url=os.environ["RAG_INTERNAL_URL"],
         headers={"Authorization": f"Bearer {os.environ['RAG_INTERNAL_TOKEN']}"},
         timeout=httpx.Timeout(30, connect=3, read=None), trust_env=False,
-    ) as http:
+    )
+
+
+async def run_job(job, store, objects, http):
+    try:
+        await index_with_lease(job, store, objects, http)
+    except InvalidDocument as error:
+        await store.fail(job, str(error), retry=False)
+    except ClaimLost:
+        logger.info("Lost indexing claim for %s", job["revision_id"])
+    except Exception as error:
+        logger.warning("Indexing revision %s failed: %s", job["revision_id"], type(error).__name__)
+        await store.fail(job, "indexing_unavailable", retry=True)
+
+
+async def run():
+    store = KnowledgeStore.from_env()
+    objects = ObjectStore()
+    async with store.pool, embedding_client() as http:
         await store.pool.wait()
         while True:
             job = await store.claim()
             if job is None:
                 await asyncio.sleep(0.5)
                 continue
-            try:
-                await index_with_lease(job, store, objects, http)
-            except InvalidDocument as error:
-                await store.fail(job, str(error), retry=False)
-            except ClaimLost:
-                logger.warning("Lost indexing claim for %s", job["revision_id"])
-            except Exception as error:
-                logger.warning("Indexing revision %s failed: %s", job["revision_id"], type(error).__name__)
-                await store.fail(job, "indexing_unavailable", retry=True)
+            await run_job(job, store, objects, http)
 
 
 if __name__ == "__main__":
