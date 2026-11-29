@@ -2,11 +2,14 @@
 
 from uuid import uuid4
 
+from asgiref.sync import sync_to_async
 from django.contrib.auth.base_user import AbstractBaseUser, BaseUserManager
-from django.contrib.auth.password_validation import validate_password
+from django.contrib.auth.hashers import make_password, verify_password
 from django.contrib.auth.validators import UnicodeUsernameValidator
 from django.db import models, transaction
 from django.utils import timezone
+
+from .passwords import validate_account_password
 
 
 class UserManager(BaseUserManager):
@@ -16,7 +19,7 @@ class UserManager(BaseUserManager):
             username=username, nickname=username,
             is_staff=admin, is_superuser=admin,
         )
-        validate_password(password, user)
+        validate_account_password(password, user)
         user.set_password(password)
         user.full_clean(validate_unique=False)
         with transaction.atomic(using=self.db):
@@ -36,7 +39,8 @@ class User(AbstractBaseUser):
     username = models.CharField(max_length=150, unique=True, null=True, validators=[UnicodeUsernameValidator()])
     nickname = models.TextField()
     phone_e164 = models.TextField(null=True, blank=True)
-    status = models.TextField(choices=[("active", "正常"), ("disabled", "停用")], default="active")
+    status = models.TextField(choices=[("active", "正常"), ("disabled", "停用"), ("deleted", "已注销")], default="active")
+    must_change_password = models.BooleanField("下次登录须修改密码", default=False)
     created_at = models.DateTimeField(default=timezone.now)
     is_staff = models.BooleanField(default=False)
     is_superuser = models.BooleanField(default=False)
@@ -47,6 +51,20 @@ class User(AbstractBaseUser):
     @property
     def is_active(self):
         return self.status == "active"
+
+    def check_password(self, raw_password):
+        # A transparent Django hash upgrade must not overwrite a concurrent reset.
+        encoded = self.password
+        correct, needs_upgrade = verify_password(raw_password, encoded)
+        if correct and needs_upgrade:
+            upgraded = make_password(raw_password)
+            if not type(self).objects.filter(pk=self.pk, password=encoded).update(password=upgraded):
+                return False
+            self.password = upgraded
+        return correct
+
+    async def acheck_password(self, raw_password):
+        return await sync_to_async(self.check_password)(raw_password)
 
     def has_perm(self, perm, obj=None):
         return self.is_active and self.is_staff and self.is_superuser

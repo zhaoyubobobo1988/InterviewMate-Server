@@ -1,0 +1,33 @@
+{% extends "admin/base_site.html" %}
+{% block content %}
+<form method="get">
+  {{ form.non_field_errors }}
+  <p>{{ form.since.label_tag }} {{ form.since }} {{ form.since.errors }} {{ form.until.label_tag }} {{ form.until }} {{ form.until.errors }}</p>
+  {% if access.can_review %}<p>{{ form.user.label_tag }} {{ form.user }} {{ form.user.errors }} {{ form.session.label_tag }} {{ form.session }} {{ form.session.errors }}</p>{% endif %}
+  <button type="submit">查询</button>
+</form>
+{% if business %}
+<h2>账号、场次与额度</h2>
+<p>按所选日期统计全站数据。活跃用户按开过场的人数计算。</p>
+<table><tbody>{% for label, value in business %}<tr><th scope="row">{{ label }}</th><td>{{ value }}</td></tr>{% endfor %}</tbody></table>
+<h2>推理请求</h2>
+<p>只统计已归档请求。同一场次、问题和阶段的后续请求计为重复尝试。空值表示没有观测数据。</p>
+<table><thead><tr><th>阶段</th><th>问题数</th><th>请求数</th><th>重复尝试</th><th>成功率</th><th>失败 / 超时 / 中断</th><th>成功耗时 P50 / P95 / P99（毫秒）</th></tr></thead>
+<tbody>{% for stage in stages %}<tr><th>{{ stage.kind }}</th><td>{{ stage.questions }}</td><td>{{ stage.attempts }}</td><td>{{ stage.retries }}</td><td>{{ stage.success_rate|floatformat:1 }}%</td><td>{{ stage.failures }} / {{ stage.timeouts }} / {{ stage.interrupted }}</td><td>{{ stage.latency }}</td></tr>{% empty %}<tr><td colspan="7">这段时间没有已归档的推理请求。</td></tr>{% endfor %}</tbody></table>
+{% for stage in stages %}{% if stage.kind == "answer" %}
+<h3>回答与检索</h3>
+<p>首段正文 / 生成耗时 P95（毫秒） {{ stage.first_ms|floatformat:"0"|default:"—" }} / {{ stage.generation|floatformat:"0"|default:"—" }}</p>
+<p>上游提供的 Token 总计 / 输入 / 输出 {{ stage.tokens|default_if_none:"—" }} / {{ stage.input_tokens|default_if_none:"—" }} / {{ stage.output_tokens|default_if_none:"—" }}</p>
+<p>请求检索 {{ stage.rag_requests }} 次（{{ stage.rag_rate|floatformat:1 }}%）。其中命中 {{ stage.hits }} 次，降级 {{ stage.fallbacks }} 次{% if stage.rag_requests %}，命中率 {{ stage.hit_rate|floatformat:1 }}%，降级率 {{ stage.fallback_rate|floatformat:1 }}%{% endif %}。</p>
+<p>检索 / 重排平均耗时（毫秒） {{ stage.retrieval_ms|floatformat:"0"|default:"—" }} / {{ stage.rerank_ms|floatformat:"0"|default:"—" }}</p>
+{% endif %}{% endfor %}
+{% endif %}
+{% if access.can_review %}
+<h2>逐题记录</h2>
+<table><thead><tr><th>时间</th><th>用户</th><th>场次 ID</th><th>问题 ID</th><th>阶段</th><th>状态</th></tr></thead>
+<tbody>{% for row in records %}<tr><td>{{ row.created_at|date:"Y-m-d H:i:s" }}</td><td>{{ row.user.username|default:"已注销" }}</td><td>{{ row.interview_session_id }}</td><td><a href="{% url 'admin:analysis_detail' row.pk %}">{{ row.question_id }}</a></td><td>{{ row.kind }}</td><td>{{ row.status }}</td></tr>{% empty %}<tr><td colspan="6">没有符合条件的记录。</td></tr>{% endfor %}</tbody></table>
+{% if records.has_previous %}<a href="{% querystring page=records.previous_page_number %}">上一页</a>{% endif %}
+{% if records.has_next %}<a href="{% querystring page=records.next_page_number %}">下一页</a>{% endif %}
+{% endif %}
+{% if access.can_erase %}<p><a href="{% url 'admin:analysis_erase' %}">按用户或场次清理分析副本</a></p>{% endif %}
+{% endblock %}

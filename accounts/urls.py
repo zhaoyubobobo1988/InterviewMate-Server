@@ -8,6 +8,7 @@ urlpatterns = [
     path("admin/", admin.site.urls),
     path("v1/account/register", views.register),
     path("v1/account/login", views.login),
+    path("v1/account/password/change", views.change_password),
     path("v1/account/me", views.profile),
     path("v1/account/devices", views.devices),
     path("v1/account/devices/<uuid:device_binding_id>", views.unbind_device),

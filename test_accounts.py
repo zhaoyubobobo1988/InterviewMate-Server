@@ -347,7 +347,7 @@ async def test_campus_migration_removes_unused_membership_tables(store):
         """) == {"version": "005_campus_minute_only"}
 
 
-STUDENT_PASSWORD = "Local-Test-Route!5m6e"
+STUDENT_PASSWORD = "Local-Route!5m6e"
 
 
 async def register_student(client):

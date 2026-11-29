@@ -1,0 +1,21 @@
+{% extends "admin/base_site.html" %}
+
+{% block content %}
+  <p>用户 {{ target }}（{{ target.pk }}）</p>
+  {% if notice %}<p>{{ notice }}</p>{% endif %}
+  {% if confirmation %}
+    <p>确认后将结算当前面试、撤销登录并清除账号身份信息。服务端分析记录会被删除，已归档音频进入清理队列。</p>
+    <p>计费和操作审计保留原账号编号。同名重新注册将创建新账号。此操作无法恢复。</p>
+    <dl><dt>操作原因</dt><dd>{{ reason }}</dd></dl>
+  {% endif %}
+  <form method="post">
+    {% csrf_token %}
+    {% if confirmation %}
+      <input type="hidden" name="confirmation" value="{{ confirmation }}">
+    {% else %}
+      {{ form.as_p }}
+    {% endif %}
+    <button type="submit">{{ submit }}</button>
+  </form>
+  <p><a href="{% url 'admin:accounts_user_change' target.pk %}">返回账号详情</a></p>
+{% endblock %}
