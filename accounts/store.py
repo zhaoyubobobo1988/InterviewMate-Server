@@ -383,6 +383,13 @@ class AccountStore:
                     raise AccountError("gift_request_conflict", 409)
                 return receipt
 
+            now = await self.now(db)
+            interview = await expire_interview(db, await active_interview(db, user_id), now)
+            deadline = interview["authorized_until"] if interview and interview["ended_at"] is None else None
+            if deadline is not None and now >= deadline:
+                await settle_interview(db, interview, deadline, "balance_exhausted")
+                deadline = None
+
             await db.execute("""
                 INSERT INTO interviewmate.minute_balances (user_id) VALUES (%s) ON CONFLICT DO NOTHING
             """, (user_id,))
@@ -397,7 +404,8 @@ class AccountStore:
             }
             try:
                 # A future open must be able to represent the full authorization deadline.
-                (await self.now(db)) + timedelta(seconds=receipt["gift_seconds"] + receipt["paid_seconds"])
+                now + timedelta(seconds=receipt["gift_seconds"] + receipt["paid_seconds"])
+                extended_until = deadline + timedelta(seconds=seconds) if deadline is not None else None
             except OverflowError as error:
                 raise AccountError("minute_balance_too_large", 422) from error
             audit = await fetch_one(db, """
@@ -416,6 +424,12 @@ class AccountStore:
                 INSERT INTO interviewmate.minute_ledger (entry_id, user_id, entry_kind, gift_delta_seconds, admin_action_id)
                 VALUES (%s, %s, 'gift', %s, %s)
             """, (entry_id, user_id, seconds, request_id))
+            if extended_until is not None:
+                await db.execute("""
+                    UPDATE interviewmate.interview_sessions
+                    SET authorized_until = %s, reserved_seconds = reserved_seconds + %s
+                    WHERE interview_session_id = %s
+                """, (extended_until, seconds, interview["interview_session_id"]))
             return receipt
 
     async def set_status(self, user_id, status, *, actor, reason):

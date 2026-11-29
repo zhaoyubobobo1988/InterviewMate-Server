@@ -513,6 +513,63 @@ async def test_open_grant_and_settlement_use_independent_connections(store, inte
     assert len(ledger) == 3 and sum(row["gift_delta_seconds"] for row in ledger) == 105
 
 
+async def test_grant_extends_active_scene_only_once(interview_api, admin_client):
+    client, advance, store = interview_api
+    _, admin_id = admin_client
+    _, login = await register_student(client)
+    user_id = UUID(login["user_id"])
+    await store.grant_minutes(user_id, admin_id=admin_id, request_id=uuid4(), minutes=1, reason="初始额度")
+    scene = (await start_interview(client, login)).json()
+    scene_url = f"/v1/interviews/{scene['interview_session_id']}"
+    headers = auth(login)
+    advance(20)
+    assert (await client.post(scene_url + "/heartbeat", headers=headers, json={"sequence": 1})).status_code == 200
+
+    command = {"admin_id": admin_id, "request_id": uuid4(), "minutes": 2, "reason": "面试中追加"}
+    first, retry = await asyncio.gather(store.grant_minutes(user_id, **command), store.grant_minutes(user_id, **command))
+    assert first == retry
+    advance(25)
+    assert (await client.post(scene_url + "/heartbeat", headers=headers, json={"sequence": 2})).status_code == 200
+    advance(16)
+    heartbeat = (await client.post(scene_url + "/heartbeat", headers=headers, json={"sequence": 3})).json()
+    assert heartbeat["ended_at"] is None
+    assert heartbeat["elapsed_seconds"] == 61 and heartbeat["reserved_seconds"] == 180
+    old_deadline = datetime.fromisoformat(scene["authorized_until"])
+    assert datetime.fromisoformat(heartbeat["authorized_until"]) == old_deadline + timedelta(minutes=2)
+    authorization = await store.interview(login["token"], UUID(scene["interview_session_id"]), require_open=True)
+    assert authorization["remaining_seconds"] == 119
+
+    ended = (await client.post(scene_url + "/end", headers=headers)).json()
+    assert ended["charged_seconds"] == 61
+    assert await store.balance(login["token"]) == {"gift_seconds": 119, "paid_seconds": 0}
+    entries = await store.ledger(login["token"], 0)
+    assert [entry["gift_delta_seconds"] for entry in entries if entry["entry_kind"] == "gift"] == [120, 60]
+
+
+async def test_grant_at_old_deadline_settles_scene_and_funds_next(interview_api, admin_client):
+    client, advance, store = interview_api
+    _, admin_id = admin_client
+    _, login = await register_student(client)
+    user_id = UUID(login["user_id"])
+    await store.grant_minutes(user_id, admin_id=admin_id, request_id=uuid4(), minutes=1, reason="初始额度")
+    scene = (await start_interview(client, login)).json()
+    scene_url = f"/v1/interviews/{scene['interview_session_id']}"
+    headers = auth(login)
+    for seq in (1, 2):
+        advance(25)
+        assert (await client.post(scene_url + "/heartbeat", headers=headers, json={"sequence": seq})).status_code == 200
+    advance(10)
+
+    receipt = await store.grant_minutes(user_id, admin_id=admin_id, request_id=uuid4(), minutes=1, reason="到期后追加")
+    assert receipt["gift_seconds"] == 60
+    ended = (await client.get(scene_url, headers=headers)).json()
+    assert ended["ended_at"] == scene["authorized_until"]
+    assert ended["end_reason"] == "balance_exhausted" and ended["charged_seconds"] == 60
+    new_scene = await start_interview(client, login)
+    assert new_scene.status_code == 200
+    assert new_scene.json()["reserved_seconds"] == 60
+
+
 async def test_admin_can_find_user_and_disable_active_scene(store, interview_api, admin_client):
     student, advance, _ = interview_api
     administrator, admin_id = admin_client
