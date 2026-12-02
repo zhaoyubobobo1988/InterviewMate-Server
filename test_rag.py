@@ -2,6 +2,8 @@ import asyncio
 import hashlib
 import json
 import os
+import subprocess
+import sys
 from io import BytesIO
 from uuid import uuid4
 
@@ -118,6 +120,42 @@ def test_markdown_keeps_headings_and_accesses_no_converter(monkeypatch):
     assert chunks == [("项目介绍", "# 项目介绍\n支持 80 人。"), ("测试方法", "## 测试方法\n两位用户分别验证。")]
     with pytest.raises(InvalidDocument, match="invalid_document"):
         extract(b"\xff", "md")
+
+
+def test_vision_pdf_is_selected_by_content_and_captions_reach_chunks(monkeypatch):
+    from rag import documents
+
+    pdf = pdf_fixture("Panel")
+    monkeypatch.setenv("RAG_VISION_MODE", "auto")
+    monkeypatch.delenv("RAG_VISION_ALLOWED_SHA256", raising=False)
+    assert documents._vision_mode_for(pdf) == "off"
+    monkeypatch.setenv("RAG_VISION_ALLOWED_SHA256", hashlib.sha256(pdf).hexdigest())
+    assert documents._vision_mode_for(pdf_fixture("Other manual")) == "off"
+
+    def parse_with_figures(data, mode, directory):
+        assert data == pdf and mode == "auto"
+        return [(1, "# 控制面板\n图中按钮 MRES")]
+
+    monkeypatch.setattr(documents, "_pdf_markdown_pages", parse_with_figures)
+    assert extract(pdf, "pdf") == [("第 1 页 · 控制面板", "# 控制面板\n图中按钮 MRES")]
+    monkeypatch.setenv("RAG_VISION_MODE", "off")
+    assert documents._vision_mode_for(pdf) == "off"
+
+
+def test_sample_pdf_can_resume_as_a_full_markdown_export(tmp_path):
+    source = tmp_path / "manual.pdf"
+    source.write_bytes(pdf_fixture("First section", "New section"))
+    out = tmp_path / "converted"
+    command = [
+        os.environ.get("RAG_MINERU_PYTHON", sys.executable), "-m", "rag.pdf_pipeline",
+        "--input", str(source), "--out", str(out), "--vision", "off",
+    ]
+    subprocess.run(command + ["--mode", "ingest", "--limit-pages", "1"], check=True, capture_output=True)
+    assert len(json.loads((out / "pages.json").read_text(encoding="utf-8"))) == 1
+    subprocess.run(command + ["--mode", "both"], check=True, capture_output=True)
+    pages = json.loads((out / "pages.json").read_text(encoding="utf-8"))
+    assert [page for page, _ in pages] == [1, 2]
+    assert "New section" in (out / "book.md").read_text(encoding="utf-8")
 
 
 def test_pooling_contract_and_experience_gate():

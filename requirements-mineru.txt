@@ -1,1 +1,7 @@
 mineru==4.2.3
+tokenizers==0.23.3
+Jinja2>=3.1,<4
+PyMuPDF==1.28.2
+lxml==6.2.1
+httpx==0.28.1
+pypdf==6.10.2

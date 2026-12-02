@@ -11,3 +11,5 @@
 *.wav binary
 *.pdf binary
 *.docx binary
+# Preserve the published vLLM template byte-for-byte on Windows and Linux.
+rag/tokenizer_data/qwen3_reranker.jinja text eol=lf whitespace=-blank-at-eof

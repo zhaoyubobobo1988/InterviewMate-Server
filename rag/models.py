@@ -9,12 +9,12 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
 from api_common import TraceId
+from .chunking import MAX_ATOMIC_CHARS
+from .chunk_input_budget import MAX_QUERY_CHARS
 
 EMBEDDING_MODEL = "Qwen/Qwen3-Embedding-4B"
 RERANKER_MODEL = "Qwen/Qwen3-Reranker-4B"
 DIMENSIONS = 2560
-MAX_CHUNK_CHARS = 700
-MAX_QUERY_CHARS = 512
 EMBED_BATCH = 4
 TOP_CANDIDATES = 15
 TOP_SOURCES = 5
@@ -34,7 +34,9 @@ class RagQuery(BaseModel):
 
 class DocumentBatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    texts: list[Annotated[str, Field(min_length=1, max_length=MAX_CHUNK_CHARS)]] = Field(
+    # One table row or code block is indivisible. Keep the ordinary 700-character
+    # target in the chunker and a bounded input contract at the embedding API.
+    texts: list[Annotated[str, Field(min_length=1, max_length=MAX_ATOMIC_CHARS)]] = Field(
         min_length=1, max_length=EMBED_BATCH
     )
 

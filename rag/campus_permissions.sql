@@ -9,6 +9,7 @@ GRANT SELECT (user_id, document_id), DELETE ON interviewmate_rag.knowledge_chunk
 GRANT SELECT, UPDATE (active_revision_id) ON interviewmate_rag.knowledge_documents TO :"worker_role";
 GRANT SELECT, UPDATE ON interviewmate_rag.knowledge_revisions TO :"worker_role";
 GRANT INSERT ON interviewmate_rag.knowledge_chunks, interviewmate_rag.file_cleanup TO :"worker_role";
+GRANT INSERT ON interviewmate_rag.knowledge_blocks, interviewmate_rag.knowledge_source_assets TO :"worker_role";
 GRANT SELECT ON interviewmate_rag.knowledge_documents, interviewmate_rag.knowledge_revisions,
     interviewmate_rag.knowledge_chunks TO :"rag_role";
 COMMIT;

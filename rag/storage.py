@@ -13,6 +13,7 @@ from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
 from . import lexical
+from .evidence import read_lines
 from .scheduler import QueueFull
 
 SCHEMA = "interviewmate_rag"
@@ -152,11 +153,20 @@ class KnowledgeStore:
         return [{field: row[field] for field in lexical.SOURCE_FIELDS} for _, row in scored[:limit]]
 
     def _chunk_rows(self, key, chunks, embeddings):
-        for index, ((section, text), vector) in enumerate(zip(chunks, embeddings, strict=True)):
+        for index,(chunk,vector) in enumerate(zip(chunks,embeddings,strict=True)):
+            if isinstance(chunk,dict):
+                section,text=chunk["section_title"],chunk["content"]
+                chunk_id=chunk["chunk_id"]
+                provenance=json.dumps({k:v for k,v in chunk.items() if k not in
+                    {"content","document_id","revision_id","chunk_id","chunk_index","section_title"}},ensure_ascii=False)
+            else:
+                section,text=chunk
+                chunk_id=uuid4()
+                provenance=None
             term_counts, token_length = lexical.counts(f"{section}\n{text}")
-            yield (*key[:3], uuid4(), section, text,
+            yield (*key[:3], chunk_id, section, text,
                    json.dumps(term_counts, ensure_ascii=False), token_length,
-                   json.dumps(vector, separators=(",", ":")), self.model_version, index)
+                   json.dumps(vector, separators=(",", ":")), self.model_version, index,provenance)
 
     async def check_admission(self, conn, user_id, document_id, replace, user_limit, *, lock=False):
         if replace:
@@ -267,7 +277,7 @@ class KnowledgeStore:
             """, (LEASE_SECONDS, *self.claimed_key(job)))
             return updated.rowcount == 1
 
-    async def publish(self, job, chunks, embeddings):
+    async def publish(self, job, chunks, embeddings, *, bundle=None):
         if not chunks or len(chunks) != len(embeddings):
             raise ValueError("Cannot publish an incomplete revision")
         key = self.claimed_key(job)
@@ -287,12 +297,31 @@ class KnowledgeStore:
             """, key)).fetchone()
             if claimed is None:
                 return False
+            if bundle is not None:
+                manifest=json.loads((bundle/"document.json").read_text(encoding="utf8"))
+                blocks=read_lines(bundle/"blocks.jsonl")
+                await conn.execute("""
+                    UPDATE interviewmate_rag.knowledge_revisions SET evidence_manifest=%s::jsonb
+                    WHERE (user_id,document_id,revision_id)=(%s,%s,%s)
+                """,(json.dumps(manifest,ensure_ascii=False),*key[:3]))
+                async with conn.cursor() as cursor:
+                    await cursor.executemany("""
+                        INSERT INTO interviewmate_rag.knowledge_blocks(user_id,document_id,revision_id,block_id,content,metadata)
+                        VALUES (%s,%s,%s,%s,%s,%s::jsonb)
+                    """,((*key[:3],b["block_id"],b["content"],json.dumps({k:v for k,v in b.items() if k not in
+                           {"document_id","revision_id","block_id","content"}},ensure_ascii=False)) for b in blocks))
+                for a in manifest["assets"]:
+                    payload=await asyncio.to_thread((bundle/a["path"]).read_bytes)
+                    await conn.execute("""
+                        INSERT INTO interviewmate_rag.knowledge_source_assets(user_id,document_id,revision_id,asset_id,mime,payload)
+                        VALUES (%s,%s,%s,%s,%s,%s)
+                    """,(*key[:3],a["asset_id"],a["mime"],payload))
             async with conn.cursor() as cursor:
                 await cursor.executemany("""
                     INSERT INTO interviewmate_rag.knowledge_chunks
                         (user_id, document_id, revision_id, chunk_id, section_title, content,
-                         term_counts, token_length, embedding, embedding_model_version, chunk_index)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s::vector, %s, %s)
+                         term_counts, token_length, embedding, embedding_model_version, chunk_index, provenance)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s::vector, %s, %s,%s::jsonb)
                 """, self._chunk_rows(key, chunks, embeddings))
             await conn.execute("""
                 UPDATE interviewmate_rag.knowledge_revisions

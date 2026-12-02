@@ -4,10 +4,12 @@ import asyncio
 import logging
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import httpx
 
-from .documents import InvalidDocument, extract
+from .documents import InvalidDocument, extract_revision
+from .errors import TransientDocumentError
 from .models import DIMENSIONS, EMBED_BATCH
 from .storage import KnowledgeStore, LEASE_SECONDS, ObjectStore
 
@@ -24,12 +26,17 @@ async def index(job, store, objects, http):
         data = await asyncio.to_thread(path.read_bytes)
     else:
         data = await objects.get(job["object_key"])
-    chunks = await asyncio.to_thread(extract, data, job["file_type"])
+    with TemporaryDirectory(prefix="interviewmate-evidence-") as directory:
+        bundle,chunks=await asyncio.to_thread(extract_revision,data,job,directory)
+        await embed_and_publish(job,store,http,bundle,chunks)
+
+
+async def embed_and_publish(job,store,http,bundle,chunks):
     vectors = []
     for offset in range(0, len(chunks), EMBED_BATCH):
         if job.get("local_upload") and not await store.renew(job):
             raise ClaimLost
-        batch = [content for _, content in chunks[offset:offset + EMBED_BATCH]]
+        batch = [chunk["content"] for chunk in chunks[offset:offset + EMBED_BATCH]]
         response = await http.post("/internal/embed-documents", json={"texts": batch})
         response.raise_for_status()
         payload = response.json()
@@ -38,7 +45,7 @@ async def index(job, store, objects, http):
                 or any(len(vector) != DIMENSIONS for vector in embeddings)):
             raise ValueError("Document embedding response does not match its index version or batch")
         vectors.extend(embeddings)
-    if not await store.publish(job, chunks, vectors):
+    if not await store.publish(job, chunks, vectors, bundle=bundle):
         raise ClaimLost
     logger.info("Indexed revision %s with %d chunks", job["revision_id"], len(chunks))
 
@@ -74,6 +81,8 @@ async def run_job(job, store, objects, http):
         await index_with_lease(job, store, objects, http)
     except InvalidDocument as error:
         await store.fail(job, str(error), retry=False)
+    except TransientDocumentError as error:
+        await store.fail(job, str(error), retry=True)
     except ClaimLost:
         logger.info("Lost indexing claim for %s", job["revision_id"])
     except Exception as error:
