@@ -78,6 +78,18 @@ def watch_pg_pool(pool, name: str, *, asynchronous: bool):
                 yield conn
 
     pool.connection = async_connection if asynchronous else sync_connection
+    # Publish one real, immediately-visible sample so short-lived tasks still
+    # expose pool capacity; subsequent snapshots refresh it while alive.
+    try:
+        from phase4_metrics import gauge
+        stats = pool.get_stats()
+        labels = {"pool": name, "worker": str(os.getpid())}
+        gauge("app_pg_pool_capacity", stats["pool_max"], labels, mode="sum")
+        gauge("app_pg_pool_idle", stats.get("pool_available", 0), labels, mode="sum")
+        gauge("app_pg_pool_held", 0, labels, mode="sum")
+        gauge("app_pg_pool_waiters", stats.get("requests_waiting", 0), labels, mode="sum")
+    except Exception:
+        pass
     return pool
 
 
@@ -89,7 +101,10 @@ def snapshot_pool_gauges():
     for pool, name, held in current:
         if pool.closed:
             continue
-        stats = pool.get_stats()
+        try:
+            stats = pool.get_stats()
+        except Exception:
+            continue
         values = totals.setdefault(name, {"capacity": 0, "idle": 0, "held": 0, "waiters": 0})
         values["capacity"] += stats["pool_max"]
         values["idle"] += stats.get("pool_available", 0)
