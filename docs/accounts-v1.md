@@ -25,10 +25,10 @@ Django 初始化引入 `django_session`、`django_admin_log`、`django_content_t
 按当前部署方式构建镜像，然后执行下列命令。前两条分别应用业务 SQL 和 Django 自身迁移。第三条交互式设置首个管理员的用户名与密码。
 
 ```sh
-docker compose run --rm --no-deps asr python -m accounts.manage migrate
-docker compose run --rm --no-deps asr python -m django migrate --settings=accounts.settings --noinput
-docker compose run --rm --no-deps asr python -m django createsuperuser --settings=accounts.settings
-docker compose up -d
+docker compose -f compose.yaml run --rm --no-deps asr python -m accounts.manage migrate
+docker compose -f compose.yaml run --rm --no-deps asr python -m django migrate --settings=accounts.settings --noinput
+docker compose -f compose.yaml run --rm --no-deps asr python -m django createsuperuser --settings=accounts.settings
+docker compose -f compose.yaml up -d
 ```
 
 仓库的组合启动示例中，Nginx 监听容器 `8000`，默认映射宿主机 `127.0.0.1:18085`。配置账号数据库后，`serve.py` 在回环 `9200` 启动 Django，Nginx 转发 `/v1/account/`、`/v1/interviews/` 和 `/admin/`，并提供镜像构建时收集的 Admin 静态文件。ASR 的示例上游端口为 `8001`，Answer 为 `9100` 至 `9103`。实际部署以该环境的路由为准。桌面端通过 HTTPS 上传 WAV，并在同一业务入口接收 SSE 回答。

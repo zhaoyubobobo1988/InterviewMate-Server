@@ -1,11 +1,41 @@
 import asyncio
+import os
+import tempfile
 import unittest
 from contextlib import aclosing
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from answer_worker import BATCH_CHARS, MAX_BUFFERED_CHARS, coalesce, interview_answer_events
 from answers import UpstreamError
+import serve
+
+
+class LauncherContextTests(unittest.TestCase):
+    def test_prepares_snapshots_only_for_the_effective_direct_mode(self):
+        class FirstChildStarted(Exception):
+            pass
+
+        for variable in ("IM_ACCOUNTS_DATABASE_URL", "IM_AI_AUTH_DATABASE_URL", None):
+            with self.subTest(variable=variable), tempfile.TemporaryDirectory() as directory:
+                database = Path(directory) / "answer-context.sqlite3"
+                env = {"RAG_INTERNAL_URL": "http://rag.invalid"}
+                if variable:
+                    env[variable] = "synthetic-campus-reader"
+                else:
+                    env["ANSWER_CONTEXT_DB"] = str(database)
+                with (patch.dict(os.environ, env, clear=True), patch("serve.signal.signal"),
+                      patch("serve.subprocess.Popen", side_effect=FirstChildStarted),
+                      self.assertRaises(FirstChildStarted)):
+                    if variable:
+                        with patch("sqlite3.connect", side_effect=AssertionError("campus SQLite")) as connect:
+                            serve.main()
+                    else:
+                        serve.main()
+                if variable:
+                    connect.assert_not_called()
+                self.assertEqual(database.exists(), variable is None)
 
 
 class AnswerWorkerTests(unittest.IsolatedAsyncioTestCase):

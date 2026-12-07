@@ -1,4 +1,10 @@
-"""Bounded, best-effort capture for the two authenticated interview endpoints."""
+"""Durable, bounded capture for the authenticated ASR and Answer endpoints.
+
+Phase 3 removes the in-process archive consumer.  At request completion the
+event is written to a shared local spool (outside the event loop), atomically
+published, and only then is a best-effort Celery notification attempted.  A
+lost Redis notification is recovered by the unified spool scanner.
+"""
 
 import asyncio
 import json
@@ -12,12 +18,13 @@ from uuid import uuid4
 from fastapi import HTTPException
 from starlette.concurrency import run_in_threadpool
 
+from .archive_spool import from_env, kick_publish
 
 logger = logging.getLogger(__name__)
 
 
 def _event_bytes(event):
-    return len(json.dumps(event, ensure_ascii=False).encode("utf-8"))
+    return len(json.dumps(event, ensure_ascii=False, default=str).encode("utf-8"))
 
 
 def _read_wav(stream, event):
@@ -42,17 +49,15 @@ def _read_wav(stream, event):
 
 
 class ArchiveQueue:
-    """Budget includes unfinished requests, queued events and the active write."""
+    """Local admission budget; persistence is done under the shared spool lock."""
 
-    def __init__(self, sink, max_items=128, max_bytes=64 * 1024 * 1024):
-        self.sink = sink
+    def __init__(self, spool, max_items=128, max_bytes=64 * 1024 * 1024):
+        self.spool = spool
         self.max_items = max_items
         self.max_bytes = max_bytes
         self.pending = set()
         self.pending_bytes = 0
-        self.jobs = asyncio.Queue()
         self.closed = False
-        self.worker = asyncio.create_task(self._run())
 
     def begin(self, event, wav_size=0):
         size = wav_size + _event_bytes(event)
@@ -64,43 +69,10 @@ class ArchiveQueue:
         self.pending_bytes += size
         return attempt
 
-    async def _run(self):
-        while True:
-            attempt = await self.jobs.get()
-            try:
-                wav = None
-                if attempt.event["kind"] == "answer":
-                    attempt.event["answer"] = await run_in_threadpool("".join, attempt.body)
-                    attempt.body.clear()
-                if attempt.audio_file is not None:
-                    try:
-                        wav = await run_in_threadpool(_read_wav, attempt.audio_file, attempt.event)
-                    except (OSError, ValueError) as error:
-                        logger.error("Archive WAV read failed for %s (%s)", attempt.event["request_id"], type(error).__name__)
-                await self.sink.write(attempt.event, wav)
-            except Exception as error:
-                # Driver exceptions may contain credentials or complete SQL parameters.
-                logger.error("Archive write failed for %s (%s)", attempt.event["request_id"], type(error).__name__)
-            finally:
-                wav = None
-                attempt.release()
-                del attempt
-                self.jobs.task_done()
-
-    async def close(self, drain_seconds=3):
+    async def close(self):
         self.closed = True
-        try:
-            await asyncio.wait_for(self.jobs.join(), drain_seconds)
-        except TimeoutError:
-            logger.warning("Archive shutdown timed out with %d unfinished requests", len(self.pending))
-        finally:
-            self.worker.cancel()
-            await asyncio.gather(self.worker, return_exceptions=True)
-            for attempt in list(self.pending):
-                attempt.release()
-            while not self.jobs.empty():
-                self.jobs.get_nowait()
-                self.jobs.task_done()
+        for attempt in list(self.pending):
+            attempt.release()
 
 
 class ArchiveAttempt:
@@ -113,12 +85,18 @@ class ArchiveAttempt:
         self.body = []
         self.body_bytes = 0
         self.started = perf_counter()
+        self._finished = False
 
     def release(self):
-        self.queue.pending.remove(self)
-        self.queue.pending_bytes -= self.size
+        if self in self.queue.pending:
+            self.queue.pending.remove(self)
+            self.queue.pending_bytes -= self.size
         if self.audio_file is not None:
-            self.audio_file.close()
+            try:
+                self.audio_file.close()
+            except OSError:
+                pass
+            self.audio_file = None
         self.body.clear()
 
     def resize(self, size):
@@ -140,7 +118,7 @@ class ArchiveAttempt:
                 logger.error("Archive WAV capture failed for %s (%s)", self.event["request_id"], type(error).__name__)
 
     def observe_answer(self, event):
-        if self not in self.queue.pending:
+        if self._finished or self not in self.queue.pending:
             return
         if event["type"] == "delta":
             delta = event["delta"]
@@ -166,27 +144,54 @@ class ArchiveAttempt:
                 else:
                     metrics[field] = value
 
-    def finish(self, error=None):
-        if self not in self.queue.pending:
-            return
-        if isinstance(error, HTTPException):
-            code = error.detail.get("code") if isinstance(error.detail, dict) else None
-            interrupted = error.status_code == 499
-            self.event.update(status="interrupted" if interrupted else "failed",
-                              error_code=code or ("client_disconnected" if interrupted else f"http_{error.status_code}"))
-        elif isinstance(error, asyncio.CancelledError):
-            self.event.update(status="interrupted", error_code="request_cancelled")
-        elif error is not None:
-            self.event.update(status="failed", error_code="internal_error")
-        metrics = self.event["metrics"]
-        if "tokens" not in self.event and "input_tokens" in metrics and "output_tokens" in metrics:
-            self.event["tokens"] = metrics["input_tokens"] + metrics["output_tokens"]
-        self.event["elapsed_ms"] = round((perf_counter() - self.started) * 1000)
-        if self.resize(_event_bytes(self.event) + self.wav_size + self.body_bytes):
-            self.queue.jobs.put_nowait(self)
+    async def finish(self, error=None):
+        """Publish the completed archive once; never let archive errors escape.
+
+        An attempt that was moved out of ``pending`` (capacity resize, shutdown)
+        must not publish: its body/audio buffers have already been released, so a
+        later successful ``finish`` would otherwise create an empty success row.
+        """
+        if self._finished or self not in self.queue.pending:
+            return False
+        self._finished = True
+        try:
+            if isinstance(error, HTTPException):
+                code = error.detail.get("code") if isinstance(error.detail, dict) else None
+                interrupted = error.status_code == 499
+                self.event.update(status="interrupted" if interrupted else "failed",
+                                  error_code=code or ("client_disconnected" if interrupted else f"http_{error.status_code}"))
+            elif isinstance(error, asyncio.CancelledError):
+                self.event.update(status="interrupted", error_code="request_cancelled")
+            elif error is not None:
+                self.event.update(status="failed", error_code="internal_error")
+            if self.event.get("kind") == "answer":
+                self.event["answer"] = "".join(self.body)
+            metrics = self.event["metrics"]
+            if "tokens" not in self.event and "input_tokens" in metrics and "output_tokens" in metrics:
+                self.event["tokens"] = metrics["input_tokens"] + metrics["output_tokens"]
+            self.event["elapsed_ms"] = round((perf_counter() - self.started) * 1000)
+            wav = None
+            if self.audio_file is not None:
+                try:
+                    wav = await run_in_threadpool(_read_wav, self.audio_file, self.event)
+                except (OSError, ValueError) as error:
+                    logger.error("Archive WAV read failed for %s (%s)", self.event["request_id"], type(error).__name__)
+            ok, reason = await run_in_threadpool(self.queue.spool.publish, self.event, wav)
+            if ok:
+                # Persistence is complete.  Redis delivery is intentionally not
+                # awaited: the scanner is the recovery path if this send is lost.
+                kick_publish(self.event["archive_id"])
+            else:
+                logger.warning("Archive spool not published for %s (%s)", self.event["request_id"], reason)
+            return ok
+        except BaseException as error:
+            logger.error("Archive publish failed for %s (%s)", self.event["request_id"], type(error).__name__)
+            return False
+        finally:
+            self.release()
 
 
-def begin_capture(request, user_id, kind, question_id, request_id, *, wav_size=0, **fields):
+def begin_capture(request, user_id, kind, question_id, request_id, *, wav_size=0, segment_no=None, **fields):
     session = getattr(request.state, "interview_session_id", None)
     if session is None:
         return None
@@ -194,10 +199,13 @@ def begin_capture(request, user_id, kind, question_id, request_id, *, wav_size=0
     if queue is None:
         return None
     event = {
+        "archive_id": str(uuid4()),
         "user_id": user_id, "interview_session_id": session, "kind": kind,
         "question_id": question_id or uuid4().hex, "request_id": request_id,
         "status": "interrupted", "error_code": "client_disconnected", "metrics": {}, **fields,
     }
+    if segment_no is not None:
+        event["segment_no"] = segment_no
     version = request.headers.get("x-client-version", "")
     if len(version) <= 64 and re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,3}(?:[-+][A-Za-z0-9.+-]+)?", version):
         event["client_version"] = version
@@ -205,14 +213,18 @@ def begin_capture(request, user_id, kind, question_id, request_id, *, wav_size=0
 
 
 async def configure_archive_capture(application, resources):
-    from .archive_sink import open_archive_sink
-
-    try:
-        sink = await resources.enter_async_context(open_archive_sink())
-    except Exception as error:
-        logger.error("Archive writer unavailable (%s)", type(error).__name__)
+    if os.environ.get("IM_ARCHIVE_SPOOL_ENABLED", "1").lower() in ("0", "false", "no"):
         return
-    if sink is not None:
-        queue = application.state.archive_queue = ArchiveQueue(sink)
-        resources.callback(delattr, application.state, "archive_queue")
-        resources.push_async_callback(queue.close)
+    try:
+        spool = await run_in_threadpool(from_env)
+        await run_in_threadpool(spool.sweep_tmp)
+    except Exception as error:
+        logger.error("Archive spool unavailable (%s)", type(error).__name__)
+        return
+    queue = application.state.archive_queue = ArchiveQueue(
+        spool,
+        max_items=int(os.environ.get("IM_ARCHIVE_LOCAL_MAX_ITEMS", "128")),
+        max_bytes=int(os.environ.get("IM_ARCHIVE_LOCAL_MAX_BYTES", str(64 * 1024 * 1024))),
+    )
+    resources.callback(delattr, application.state, "archive_queue")
+    resources.push_async_callback(queue.close)

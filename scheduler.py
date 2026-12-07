@@ -1,6 +1,7 @@
 """Bounded per-user queues for fixed batches or continuous inference."""
 
 import asyncio
+import inspect
 from collections import Counter, OrderedDict, deque
 from dataclasses import dataclass, field, replace
 import logging
@@ -60,7 +61,7 @@ class Limits:
     batch_wait_ms: int = 10
     max_pending: int = 12
     max_per_user: int = 2
-    max_audio_seconds: int = 300
+    max_audio_seconds: int = 900
     batch_audio_seconds: int = 300
 
     def __post_init__(self):
@@ -94,6 +95,30 @@ class Job:
     request_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     state: str = "queued"
     queue_ms: float = 0
+    admission_ms: float = 0
+    read_ms: float = 0
+    prepare_queue_ms: float = 0
+    prepare_ms: float = 0
+    hotword_retry_ms: float = 0
+    engine_ms: float | None = None
+
+
+async def finish_native(awaitable):
+    """Keep admission and file ownership until a submitted native call has actually ended."""
+    work = asyncio.ensure_future(awaitable)
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        while not work.done():
+            try:
+                await asyncio.shield(work)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not work.cancelled():
+            work.exception()
+        raise
 
 
 class Scheduler:
@@ -110,10 +135,15 @@ class Scheduler:
         self.wake = asyncio.Event()
         self.capacity = asyncio.Event()
         self.waiting_for_capacity = 0
+        # A decoding job owns its user slot and audio budget before the native
+        # reader starts.  It is deliberately not in the inference queue yet.
+        self.decoding = 0
+        self.decoding_drained = asyncio.Event()
+        self.decoding_drained.set()
         self.worker = asyncio.create_task(self._run())
 
     async def enqueue(self, user_id, seconds, read_samples, context, started_at):
-        queued_at = time.perf_counter()
+        admission_started = time.perf_counter()
         self.waiting_for_capacity += 1
         try:
             while not self.closing and (
@@ -125,18 +155,42 @@ class Scheduler:
                 await self.capacity.wait()
             if self.closing:
                 raise busy("service_stopping", "语音服务正在停止")
+            # Reserve before the first await.  Decoding is part of the
+            # outstanding count and audio budget; otherwise two callers could
+            # both pass the old counters while their readers are in flight.
+            loop = asyncio.get_running_loop()
+            job = Job(user_id, None, context, seconds, started_at, loop.create_future(),
+                      admission_started)
+            job.admission_ms = (time.perf_counter() - admission_started) * 1000
+            job.state = "decoding"
+            self.users[user_id] += 1
+            self.queued += 1
+            self.audio_seconds += seconds
+            self.counts["accepted"] += 1
+            self.decoding += 1
+            self.decoding_drained.clear()
         finally:
             self.waiting_for_capacity -= 1
 
-        # Load the uploaded WAV only after capacity is available. There is no
-        # await between checking capacity and accounting for the new job.
-        loop = asyncio.get_running_loop()
-        job = Job(user_id, read_samples(), context, seconds, started_at, loop.create_future(), queued_at)
+        read_started = time.perf_counter()
+        try:
+            samples = read_samples()
+            job.samples = await finish_native(samples) if inspect.isawaitable(samples) else samples
+            job.read_ms = (time.perf_counter() - read_started) * 1000
+            if self.closing:
+                raise busy("service_stopping", "语音服务正在停止")
+        except BaseException:
+            self.queued -= 1
+            job.future.cancel()
+            self._release(job)
+            raise
+        finally:
+            self.decoding -= 1
+            if not self.decoding:
+                self.decoding_drained.set()
+
+        job.state = "queued"
         self.queues.setdefault(user_id, deque()).append(job)
-        self.users[user_id] += 1
-        self.queued += 1
-        self.audio_seconds += seconds
-        self.counts["accepted"] += 1
         self.wake.set()
         return job
 
@@ -193,14 +247,22 @@ class Scheduler:
             self.counts["completed"] += 1
             job.future.set_result({
                 "result": result, "request_id": job.request_id,
-                "queue_ms": round(job.queue_ms),
-                "inference_ms": round(inference_ms), "batch_size": batch_size,
+                "admission_ms": round(job.admission_ms, 1),
+                "read_ms": round(job.read_ms, 1),
+                "queue_ms": round(job.queue_ms, 1),
+                "prepare_queue_ms": round(job.prepare_queue_ms, 1),
+                "prepare_ms": round(job.prepare_ms, 1),
+                "inference_ms": round(inference_ms, 1),
+                **({"engine_ms": round(job.engine_ms, 1)} if job.engine_ms is not None else {}),
+                "hotword_retry_ms": round(job.hotword_retry_ms, 1),
+                "batch_size": batch_size,
                 "elapsed_ms": round((time.perf_counter() - job.started_at) * 1000),
             })
         else:
             self.counts["abandoned"] += 1
-        logger.info("ASR request=%s user=%s batch=%d audio_s=%.2f queue_ms=%.1f inference_ms=%.1f abandoned=%s",
-                    job.request_id, job.user_id, batch_size, job.seconds, job.queue_ms, inference_ms, job.future.cancelled())
+        logger.info("ASR request=%s user=%s batch=%d audio_s=%.2f admission_ms=%.1f read_ms=%.1f queue_ms=%.1f inference_ms=%.1f hotword_retry_ms=%.1f abandoned=%s",
+                    job.request_id, job.user_id, batch_size, job.seconds, job.admission_ms, job.read_ms,
+                    job.queue_ms, inference_ms, job.hotword_retry_ms, job.future.cancelled())
 
     def _fail(self, job):
         self.counts["failed"] += 1
@@ -216,8 +278,10 @@ class Scheduler:
             index for index, (job, result) in enumerate(zip(batch, results))
             if not job.future.done() and _echoes_hotwords(result.text, job.context)
         ]
+        retry_ms = 0.0
         if echoes:
             logger.info("Retrying %d ASR hotword echoes without hints", len(echoes))
+            retry_started = time.perf_counter()
             results = list(results)
             try:
                 retried = self.infer([replace(batch[index], context="") for index in echoes])
@@ -230,6 +294,9 @@ class Scheduler:
             else:
                 for index, result in zip(echoes, retried):
                     results[index] = _clean_result(result, batch[index].context)
+            retry_ms = (time.perf_counter() - retry_started) * 1000
+        for index in echoes:
+            batch[index].hotword_retry_ms = retry_ms
         return results, (time.perf_counter() - started) * 1000
 
     async def _run(self):
@@ -262,7 +329,7 @@ class Scheduler:
 
     def snapshot(self, user_id=None, admin=False):
         result = {
-            "queued": self.queued, "running": self.running,
+            "queued": self.queued, "decoding": self.decoding, "running": self.running,
             "waiting_for_capacity": self.waiting_for_capacity,
             "outstanding_audio_seconds": round(self.audio_seconds, 2),
             "limits": self.limits.__dict__, "counts": dict(self.counts),
@@ -283,6 +350,9 @@ class Scheduler:
                     job.future.set_exception(busy("service_stopping", "语音服务正在停止"))
         self.wake.set()
         await self.worker
+        # Native readers are not interruptible.  Wait for every reservation to
+        # finish before the caller shuts the preprocessing pool down.
+        await self.decoding_drained.wait()
 
 
 class ContinuousScheduler(Scheduler):
@@ -321,10 +391,15 @@ class ContinuousScheduler(Scheduler):
         started = time.perf_counter()
         try:
             result = await self.infer(job.samples, job.context, job.request_id)
+            job.prepare_queue_ms = float(getattr(result, "prepare_queue_ms", 0.0))
+            job.prepare_ms = float(getattr(result, "prepare_ms", 0.0))
+            job.engine_ms = getattr(result, "engine_ms", None)
             if not job.future.done() and _echoes_hotwords(result.text, job.context):
                 logger.info("Retrying ASR request %s without hotword hints", job.request_id)
+                retry_started = time.perf_counter()
                 result = await self.infer(job.samples, "", job.request_id + "-plain")
                 result = _clean_result(result, job.context)
+                job.hotword_retry_ms = (time.perf_counter() - retry_started) * 1000
         except Exception:
             logger.exception("ASR inference failed for request=%s", job.request_id)
             self._fail(job)

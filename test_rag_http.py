@@ -43,8 +43,8 @@ def test_four_answer_processes_keep_plain_requests_moving_during_rag_wait(tmp_pa
         )
 
         class Store:
-            async def has_ready(self, user):
-                return user == "owner"
+            async def has_ready(self, user, *, source_revisions=()):
+                return user == "owner" and all(rev == source.revision_id for rev in source_revisions)
 
             async def nearest(self, user, _embedding):
                 assert user == "owner"
@@ -57,7 +57,7 @@ def test_four_answer_processes_keep_plain_requests_moving_during_rag_wait(tmp_pa
                 return [[1.0]]
 
             async def rerank(self, _question, rows, _score):
-                return rows
+                return [] if _question == "灯塔诊断屏的服务代码是什么？" else rows
 
         fixtures = FastAPI()
         runtime = RagRuntime(Store(), Models(), scheduler, 0.6)
@@ -71,6 +71,11 @@ def test_four_answer_processes_keep_plain_requests_moving_during_rag_wait(tmp_pa
         @fixtures.post("/chat/completions")
         async def fake_model(request: Request):
             payload = await request.json()
+            if payload["messages"][-1]["content"] == "灯塔诊断屏的服务代码是什么？":
+                rules = payload["messages"][0]["content"]
+                assert "本次检索返回 0 条证据" in rules and "不猜测具体值" in rules
+            if payload["messages"][-1]["content"] == "plain":
+                assert "本次检索返回 0 条证据" not in payload["messages"][0]["content"]
             value = "带参考" if "隔离样例片段" in payload["messages"][-1]["content"] else "普通回答"
             event = json.dumps({"choices": [{"delta": {"content": value}}]}, ensure_ascii=False)
             return StreamingResponse(iter((f"data: {event}\n\n", "data: [DONE]\n\n")), media_type="text/event-stream")
@@ -148,6 +153,9 @@ def test_four_answer_processes_keep_plain_requests_moving_during_rag_wait(tmp_pa
                 assert any(event.get("delta") == "带参考" for event in answer)
                 cited = next(event for event in answer if event["type"] == "knowledge")
                 assert cited["sources"][0]["chunkId"] == str(source.chunk_id)
+                no_hit = await ask(worker_urls[2], payload("灯塔诊断屏的服务代码是什么？", rag=True))
+                assert no_hit[-1]["type"] == "done"
+                assert next(event["sources"] for event in no_hit if event["type"] == "knowledge") == []
                 foreign = await client.post(worker_urls[3] + "/answers/stream", json=payload("Redis", rag=True),
                                             headers={"Authorization": "Bearer other-key"})
                 assert foreign.status_code == 409

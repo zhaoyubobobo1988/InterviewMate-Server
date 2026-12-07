@@ -103,6 +103,36 @@ def test_vision_cache_includes_context_model_and_prompt(tmp_path):
         assert parts[1]["type"] == "image_url"
 
 
+def test_standalone_office_image_sees_its_adjacent_paragraphs(tmp_path, monkeypatch):
+    import base64
+    from io import BytesIO
+    from rag import evidence_pdf
+    from rag.evidence_office import prepare_office
+
+    png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+s0XkAAAAASUVORK5CYII="
+    markdown = f"# 诊断\n\n服务代码见下图。\n\n![](data:image/png;base64,{png})\n\n记录屏幕值。\n"
+    word, buf = Document(), BytesIO()
+    word.add_heading("诊断", level=1)
+    word.add_paragraph("服务代码见下图。")
+    word.add_picture(BytesIO(base64.b64decode(png)))
+    word.add_paragraph("记录屏幕值。")
+    word.save(buf)
+    contexts = []
+
+    def observe(_client, _image, _mime, context):
+        contexts.append(context)
+        return dict(status="vision", index=True, literal="CODE 47", knowledge="服务代码为 47。")
+
+    monkeypatch.setattr(evidence_pdf, "read_figure", observe)
+    for kind, blob in (("md", markdown.encode()), ("docx", buf.getvalue())):
+        e = Evidence(tmp_path / kind, "source." + kind, blob, kind)
+        prepare_office(e, blob, kind, object())
+        figure, = [block for block in e.blocks if block["content_type"] == "image"]
+        assert figure["source_asset_id"] and "47" in figure["content"]
+        assert contexts[-1]["before"] == "服务代码见下图。" and contexts[-1]["after"] == "记录屏幕值。"
+        assert contexts[-1]["section"] == ["诊断"]
+
+
 def test_non_paginated_sources_markdown_docx_and_inline_images(tmp_path):
     from io import BytesIO
 
@@ -222,11 +252,12 @@ def test_worker_publication_persists_real_spans_and_source_and_same_revision(
                 assert block["metadata"]["locator"] == source["locator"]
                 blob = await (
                     await conn.execute(
-                        "SELECT payload FROM interviewmate_rag.knowledge_source_assets WHERE user_id=%s AND mime='text/markdown'",
+                        "SELECT object_key,size_bytes,asset_id FROM interviewmate_rag.knowledge_source_assets WHERE user_id=%s AND mime='text/markdown'",
                         (owner,),
                     )
                 ).fetchone()
-                assert bytes(blob["payload"]) == raw
+                from hashlib import sha256
+                assert blob == {"object_key": str(rev), "size_bytes": len(raw), "asset_id": sha256(raw).hexdigest()}
             await st.delete_document(owner, doc)
             async with pool.connection() as conn:
                 for table in ("knowledge_blocks", "knowledge_source_assets"):

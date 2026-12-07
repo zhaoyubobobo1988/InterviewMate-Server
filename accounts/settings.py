@@ -52,7 +52,17 @@ DATABASES = {"default": {
     "HOST": connection.pop("host", ""),
     "PORT": connection.pop("port", ""),
     "OPTIONS": connection,
+    "CONN_MAX_AGE": 0,
+    "CONN_HEALTH_CHECKS": True,
 }}
+
+if management_url := os.environ.get("RAG_MANAGEMENT_DATABASE_URL"):
+    params = conninfo_to_dict(management_url)
+    DATABASES["knowledge"] = {
+        "ENGINE": "django.db.backends.postgresql", "NAME": params.pop("dbname"),
+        "USER": params.pop("user", ""), "PASSWORD": params.pop("password", ""),
+        "HOST": params.pop("host", ""), "PORT": params.pop("port", ""), "OPTIONS": params,
+    }
 
 AUTH_USER_MODEL = "accounts.User"
 AUTH_PASSWORD_VALIDATORS = [

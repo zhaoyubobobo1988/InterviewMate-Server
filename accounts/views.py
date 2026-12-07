@@ -1,5 +1,7 @@
 """Desktop JSON endpoints using the existing bearer sessions and transactions."""
 
+import logging
+import os
 from functools import wraps
 from typing import Annotated
 from uuid import UUID
@@ -14,6 +16,9 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .models import User
 from .store import AccountError
+
+
+logger = logging.getLogger(__name__)
 
 
 class Payload(BaseModel):
@@ -73,10 +78,20 @@ def api(*methods):
             try:
                 response = await view(request, store, *args, **kwargs)
             except AccountError as error:
-                response = JsonResponse({"detail": {"code": error.code}}, status=error.status)
+                detail = {"code": error.code}
+                if error.message:
+                    detail["message"] = error.message
+                detail.update(error.extra)
+                response = JsonResponse({"detail": detail}, status=error.status)
                 if error.status == 401:
                     response.headers["WWW-Authenticate"] = "Bearer"
+            except Exception:
+                logger.exception("Unhandled API error on %s %s", request.method, request.path)
+                raise
             response.headers["Cache-Control"] = "no-store"
+            # Helps operators prove which of the four API workers served a
+            # request without caching any business state.
+            response.headers["X-Worker-Pid"] = str(os.getpid())
             return response
 
         return endpoint

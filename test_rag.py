@@ -75,6 +75,25 @@ def test_realtime_embedding_takes_slot_before_next_background_batch():
     run(scenario())
 
 
+def test_background_batch_waits_while_realtime_is_reranking():
+    async def scenario():
+        queue = RagScheduler(capacity=2, pipelines=1, embedding=2, reranking=1)
+        started = asyncio.Event()
+
+        async def background_batch():
+            async with queue.embed(realtime=False):
+                started.set()
+
+        async with queue.retrieve(), queue.rerank():
+            job = asyncio.create_task(background_batch())
+            await asyncio.sleep(0)
+            assert not started.is_set()
+        await asyncio.wait_for(job, timeout=1)
+        assert started.is_set()
+
+    run(scenario())
+
+
 def pdf_fixture(*texts):
     writer = PdfWriter()
     font = DictionaryObject({

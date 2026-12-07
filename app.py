@@ -11,7 +11,7 @@ from uuid import uuid4
 
 import numpy as np
 import soundfile as sf
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.websockets import WebSocketState
@@ -62,6 +62,10 @@ async def lifespan(application):
     application.state.context = "The following words may appear in the audio: " + ", ".join(words)
     application.state.hotword_count = len(words)
     application.state.limits = Limits.from_env()
+    preprocess_threads = int(os.environ.get("ASR_PREPROCESS_THREADS", "1"))
+    if preprocess_threads not in (1, 2, 4, 8):
+        raise ValueError("ASR_PREPROCESS_THREADS must be one of 1, 2, 4, 8")
+    application.state.preprocess_threads = preprocess_threads
     backend = os.environ.get("ASR_BACKEND", "transformers")
     if backend not in {"transformers", "vllm"}:
         raise ValueError("ASR_BACKEND must be transformers or vllm")
@@ -76,6 +80,7 @@ async def lifespan(application):
                 os.environ["MODEL_PATH"],
                 max_num_seqs=application.state.limits.batch_size,
                 gpu_memory_utilization=float(os.environ.get("ASR_VLLM_GPU_MEMORY_UTILIZATION", "0.28")),
+                preprocess_threads=preprocess_threads,
             )
             resources.callback(model.close)
             await model.transcribe(np.zeros(16000, dtype=np.float32), application.state.context, "warmup")
@@ -118,8 +123,10 @@ async def _submit_audio(file, user_id, context, started_at, archive):
                 if audio.samplerate != 16000 or audio.channels != 1 or not 0 < audio.frames <= 16000 * MAX_AUDIO_SECONDS:
                     raise HTTPException(400, "Expected 16 kHz mono WAV, duration at most 300 seconds")
                 queued_at = time.perf_counter()
+
                 job = await scheduler.enqueue(
-                    user_id, audio.frames / 16000, lambda: audio.read(dtype="float32"), context, started_at
+                    user_id, audio.frames / SAMPLE_RATE,
+                    lambda: run_in_threadpool(audio.read, dtype="float32"), context, started_at,
                 )
                 if archive is not None:
                     archive.event["request_id"] = job.request_id
@@ -191,7 +198,7 @@ async def _finish_live(socket, user_id, pcm, commit):
     scheduler = app.state.scheduler
     job = await scheduler.enqueue(
         user_id, len(pcm) / (2 * SAMPLE_RATE),
-        lambda: np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768,
+        lambda: run_in_threadpool(lambda: np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768),
         context, time.perf_counter(),
     )
     try:
@@ -246,9 +253,12 @@ async def health():
     return {"status": "ready", "model": MODEL_ID, "backend": app.state.backend,
             "live_asr": True,
             "hotword_count": app.state.hotword_count,
+            "preprocess_threads": app.state.preprocess_threads,
             "scheduler": {"queued": app.state.scheduler.queued, "running": app.state.scheduler.running,
                           "waiting_for_capacity": app.state.scheduler.waiting_for_capacity,
-                          "batch_size": app.state.limits.batch_size}}
+                          "batch_size": app.state.limits.batch_size,
+                          "max_audio_seconds": app.state.limits.max_audio_seconds,
+                          "single_audio_seconds": MAX_AUDIO_SECONDS}}
 
 
 @app.get("/v1/asr/status")
@@ -266,6 +276,7 @@ async def transcribe(
     prompt: Annotated[str, Form(max_length=4000)] = "",
     question_id: Annotated[str | None, Form(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")] = None,
     source: Annotated[Literal["microphone", "system", "file"] | None, Form()] = None,
+    segment_no: Annotated[int | None, Header(alias="X-Audio-Segment-No", ge=1, le=2147483647)] = None,
 ):
     start = time.perf_counter()
     context = app.state.context
@@ -275,6 +286,7 @@ async def transcribe(
     archive = begin_capture(
         request, user_id, "asr", question_id, uuid4().hex, model=MODEL_ID, source=source,
         audio_bytes=file.size, wav_size=file.size if file.size and file.size <= MAX_UPLOAD_BYTES else 0,
+        segment_no=segment_no,
     )
     try:
         if archive is not None:
@@ -298,16 +310,21 @@ async def transcribe(
         result = response.pop("result")
         if archive is not None:
             archive.event["transcript"] = result.text
-            archive.event["metrics"].update(inference_ms=response["inference_ms"], queue_ms=response["queue_ms"])
+            archive.event["metrics"].update({
+                key: response[key] for key in (
+                    "admission_ms", "read_ms", "queue_ms", "prepare_queue_ms",
+                    "prepare_ms", "engine_ms", "inference_ms", "hotword_retry_ms",
+                ) if key in response
+            })
         if hasattr(request.state, "interview_deadline"):
             await authenticate_interview(request)
     except BaseException as error:
         if archive is not None:
-            archive.finish(error)
+            await archive.finish(error)
         raise
     if archive is not None:
         archive.event.update(status="success", error_code=None)
-        archive.finish()
+        await archive.finish()
     return {
         "text": result.text,
         "language": result.language,

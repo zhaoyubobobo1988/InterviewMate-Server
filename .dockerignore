@@ -10,3 +10,12 @@ credentials/
 .updates/
 backups/
 *.zip
+.venv/
+data/
+artifacts/
+vision-cache/
+rag/backfill.py
+rag/bank_benchmark.py
+rag/bench*.py
+rag/trace_*.py
+rag/manual_export.py

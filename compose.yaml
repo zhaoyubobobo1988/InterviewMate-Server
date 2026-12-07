@@ -7,14 +7,14 @@ services:
     env_file: .env
     environment:
       MODEL_PATH: /models/Qwen3-ASR-1.7B
-      ANSWER_CONTEXT_DB: /data/answer-context.sqlite3
       HOTWORDS_FILE: /app/hotwords.txt
       ASR_USERS_FILE: /app/users/registry.json
       ASR_BATCH_SIZE: ${ASR_BATCH_SIZE:-32}
       ASR_BATCH_WAIT_MS: ${ASR_BATCH_WAIT_MS:-20}
       ASR_MAX_PENDING: ${ASR_MAX_PENDING:-50}
       ASR_MAX_PER_USER: ${ASR_MAX_PER_USER:-2}
-      ASR_MAX_AUDIO_SECONDS: ${ASR_MAX_AUDIO_SECONDS:-1500}
+      ASR_MAX_AUDIO_SECONDS: ${ASR_MAX_AUDIO_SECONDS:-900}
+      ASR_PREPROCESS_THREADS: ${ASR_PREPROCESS_THREADS:-2}
       ASR_BATCH_AUDIO_SECONDS: ${ASR_BATCH_AUDIO_SECONDS:-300}
     ports:
       - "${ASR_BIND_HOST:-127.0.0.1}:${ASR_PORT:-18085}:8000"
@@ -22,7 +22,6 @@ services:
       - ./models:/models:ro
       - ./hotwords.txt:/app/hotwords.txt:ro
       - ./users:/app/users:ro
-      - answer-contexts:/data
     read_only: true
     tmpfs:
       - /tmp:size=1g,mode=1777
@@ -42,6 +41,3 @@ services:
       timeout: 5s
       start_period: 180s
       retries: 5
-
-volumes:
-  answer-contexts:

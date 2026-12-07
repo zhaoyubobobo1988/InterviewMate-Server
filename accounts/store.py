@@ -35,10 +35,12 @@ VALID_SESSION = """
 
 
 class AccountError(Exception):
-    def __init__(self, code: str, status: int):
+    def __init__(self, code: str, status: int, message: str | None = None, extra: dict | None = None):
         super().__init__(code)
         self.code = code
         self.status = status
+        self.message = message
+        self.extra = extra or {}
 
 
 def digest(credential: str) -> bytes:
@@ -668,9 +670,12 @@ class AccountStore:
 
 
 @asynccontextmanager
-async def open_store(database_url, *, clock=None):
+async def open_store(database_url, *, clock=None, max_size=4):
+    # Shared default is deliberately small: ASR/Answer and one-off management
+    # commands use this helper too.  The Business API lifespan explicitly asks
+    # for 8 per worker; it must not enlarge every other caller.
     async with AsyncConnectionPool(
-        database_url, min_size=1, max_size=4, open=False,
+        database_url, min_size=1, max_size=max_size, open=False,
         kwargs={"row_factory": dict_row, "connect_timeout": 5},
     ) as pool:
         await pool.wait(timeout=5)

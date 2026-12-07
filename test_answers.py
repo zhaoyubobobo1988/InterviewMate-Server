@@ -536,7 +536,7 @@ class AnswerConcurrencyInterfaceTests(unittest.IsolatedAsyncioTestCase):
             active = state.capacity.reserve()
             with patch.object(service.app, "state", state):
                 payload = AnswerRequest(question="queued", contextId=context.context_id)
-                waiting = await service.answers(Request({"type": "http"}), payload, "alice")
+                waiting = await service.answers(Request({"type": "http", "app": service.app}), payload, "alice")
                 async with httpx.AsyncClient(
                     transport=httpx.ASGITransport(app=service.app), base_url="http://test",
                     headers={"Authorization": "Bearer tok-alice"},
@@ -580,7 +580,7 @@ class AnswerConcurrencyInterfaceTests(unittest.IsolatedAsyncioTestCase):
 
             async def run(question):
                 response = await service.answers(
-                    Request({"type": "http"}), AnswerRequest(question=question, contextId=context.context_id), "alice",
+                    Request({"type": "http", "app": service.app}), AnswerRequest(question=question, contextId=context.context_id), "alice",
                 )
 
                 async def receive():

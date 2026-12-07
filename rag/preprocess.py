@@ -112,8 +112,6 @@ def main():
     config = VisionConfig.from_env()
     config.prompt_version = CONTEXT_PROMPT_VERSION
     with VisionClient(config) as v:
-        if args.vision and not v.config.enabled:
-            raise ValueError("vision credentials missing")
         e, _ = build(
             args.input,
             args.out,

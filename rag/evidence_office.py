@@ -26,6 +26,16 @@ def attr(node, name):
     return node.get("{" + XML["w"] + "}" + name) if node is not None else None
 
 
+def figure_context(before, after, previous, following):
+    # Adjacent paragraphs supply the instructions for a standalone illustration.
+    # Do not send neighbouring encoded images back to the VLM as text.
+    def clean(text):
+        return IMAGE.sub(lambda match: match[1] or "", text).strip()
+
+    return dict(before="\n".join(filter(None, (clean(previous), clean(before))))[-420:],
+                after="\n".join(filter(None, (clean(after), clean(following))))[:420])
+
+
 def office_figure(e, blob, mime, section, loc, alt, context, client):
     from .evidence_pdf import read_figure
 
@@ -54,7 +64,7 @@ def office_figure(e, blob, mime, section, loc, alt, context, client):
                 result=result,
             )
         )
-        e.add(
+        return e.add(
             "image",
             content,
             section,
@@ -79,6 +89,33 @@ def markdown(e, text, client):
     offsets = [0]
     for line in lines:
         offsets.append(offsets[-1] + len(line))
+
+    def neighbor(index, step):
+        while 0 <= index < len(lines):
+            value = lines[index].strip()
+            if value:
+                return "" if re.match(r"^#{1,6}[ \t]", value) else value
+            index += step
+        return ""
+
+    def pipe_cell(text, row, col, line_number, image_cells):
+        def replace_image(match):
+            ref = next(v for v in match.groups()[1:] if v)
+            data = re.fullmatch(r"data:(image/[\w.+-]+);base64,([a-zA-Z0-9+/=]+)", ref, re.I)
+            if not data:
+                return match[0]
+            blob = base64.b64decode(data[2], validate=True)
+            where = dict(origin="markdown", paragraph=line_number, table_row=row, table_col=col,
+                         cell_char_start=match.start(), cell_char_end=match.end())
+            ctx = figure_context(lines[line_number].split(match[0], 1)[0], text[match.end():],
+                                 lines[start], neighbor(i - 1, 1))
+            block = office_figure(e, blob, data[1], section, where, match[1] or "", ctx, client)
+            asset_id = block["source_asset_id"] if block else e.asset(blob, data[1], "image")
+            image_cells.setdefault((row, col), []).append(dict(source_asset_id=asset_id, locator=where))
+            return block["content"] if block else ""
+
+        return IMAGE.sub(replace_image, text)
+
     i = 0
     section = []
     tables = Tables()
@@ -104,8 +141,12 @@ def markdown(e, text, client):
             re.match(r"^(#{1,6})[ \t]+(.+?)\s*#*\s*$", line) if not fence else None
         )
         if heading:
-            section = section[: len(heading[1]) - 1] + [heading[2]]
+            title = heading[2]
+            if ";base64," in title.lower():
+                title = IMAGE.sub(lambda m: m[1] or "", title).strip()
+            section = section[: len(heading[1]) - 1] + [title]
         markup = None
+        image_cells = {}
         if not fence and re.match(r"^\s*<table[\s>]", line, re.I):
             while not re.search(
                 r"</table\s*>", "".join(lines[start:i]), re.I
@@ -127,7 +168,11 @@ def markdown(e, text, client):
             def cells(row):
                 return re.split(r"(?<!\\)\|", row.strip().strip("|"))
 
-            rows = [cells(lines[start])] + [cells(row) for row in lines[start + 2 : i]]
+            rows = [
+                [pipe_cell(value, row, col, n, image_cells) if "base64," in value.lower() else value
+                 for col, value in enumerate(cells(lines[n]))]
+                for row, n in enumerate([start, *range(start + 2, i)])
+            ]
             markup = (
                 "<table>"
                 + "".join(
@@ -148,7 +193,15 @@ def markdown(e, text, client):
             raw = "".join(lines[start:i]).encode()
             asset = e.asset(raw, "text/markdown", "table", ".md")
             grid, h, title = html_grid(markup)
+            for (row, col), sources in image_cells.items():
+                grid[row][col]["image_asset_ids"] = [s["source_asset_id"] for s in sources]
+            first_block = len(e.blocks)
             tables.emit(e, grid, h, title, [], section, loc, asset)
+            for block in e.blocks[first_block:]:
+                sources = [s for (row, _), links in image_cells.items() if row == block["locator"]["row"]
+                           for s in links]
+                if sources:
+                    block["related_sources"] = [*block["related_sources"], *sources]
             continue
         pos = 0
         for m in IMAGE.finditer(line):
@@ -184,7 +237,7 @@ def markdown(e, text, client):
                     char_end=offsets[start] + m.end(),
                 ),
                 m[1] or "",
-                dict(before=line[: m.start()][-420:], after=line[m.end() :][:420]),
+                figure_context(line[:m.start()], line[m.end():], neighbor(start - 1, -1), neighbor(i, 1)),
                 client,
             )
             pos = m.end()
@@ -221,6 +274,24 @@ def docx(e, data, client):
                 level = attr(sty.find("w:pPr/w:outlineLvl", XML), "val")
                 if level and level.isdigit() and int(level) < 9:
                     outline_styles[attr(sty, "styleId")] = int(level) + 1
+
+        def heading_level(paragraph):
+            style = attr(paragraph.find("w:pPr/w:pStyle", XML), "val") or ""
+            level = attr(paragraph.find("w:pPr/w:outlineLvl", XML), "val")
+            if level and level.isdigit() and int(level) < 9:
+                return int(level) + 1
+            match = re.search(r"(?:heading|标题)\s*([1-9])", style, re.I)
+            return outline_styles.get(style) or (int(match[1]) if match else 0)
+
+        def neighbor(paragraph, preceding):
+            for sibling in paragraph.itersiblings(preceding=preceding):
+                if sibling.tag != "{" + XML["w"] + "}p" or heading_level(sibling):
+                    break
+                value = "".join(sibling.xpath(".//w:t/text()", namespaces=XML)).strip()
+                if value:
+                    return value
+            return ""
+
         for i, item in enumerate(body):
             loc = {"origin": path, "body_index": i}
             tag = etree.QName(item).localname
@@ -286,15 +357,8 @@ def docx(e, data, client):
             if tag != "p":
                 continue
             nodes = item.xpath(".//w:t|.//w:tab|.//w:br|.//a:blip", namespaces=XML)
-            text = "".join(n.text or "" for n in nodes)
-            sty = attr(item.find("w:pPr/w:pStyle", XML), "val") or ""
-            lev = attr(item.find("w:pPr/w:outlineLvl", XML), "val")
-            h = re.search(r"(?:heading|标题)\s*([1-9])", sty, re.I)
-            level = (
-                int(lev) + 1
-                if lev and lev.isdigit() and int(lev) < 9
-                else outline_styles.get(sty) or (int(h[1]) if h else 0)
-            )
+            text = "".join(n.text or {"tab": "\t", "br": "\n"}.get(etree.QName(n).localname, "") for n in nodes)
+            level = heading_level(item)
             if level:
                 section = section[: level - 1] + [text.strip()]
             pos = 0
@@ -327,7 +391,7 @@ def docx(e, data, client):
                             section,
                             dict(loc, paragraph=i, run=index, part_name=dest),
                             "",
-                            dict(before=text[:pos][-420:], after=text[pos:][:420]),
+                            figure_context(text[:pos], text[pos:], neighbor(item, True), neighbor(item, False)),
                             client,
                         )
                     start = pos

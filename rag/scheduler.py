@@ -18,15 +18,29 @@ class RagScheduler:
         self.reranking = asyncio.Semaphore(reranking)
         self.embed_limit = embedding
         self.changed = asyncio.Condition()
-        self.waiting = self.active = self.peak_waiting = 0
+        self.checking = self.waiting = self.active = self.peak_waiting = 0
         self.admitted = self.started = self.finished = self.rejected = 0
         self.embed_active = self.realtime_embed_waiting = self.background_active = 0
 
     @asynccontextmanager
-    async def retrieve(self):
-        if self.waiting + self.active >= self.capacity:
+    async def checking_readiness(self):
+        self._check_capacity()
+        self.checking += 1
+        try:
+            yield
+        finally:
+            async with self.changed:
+                self.checking -= 1
+                self.changed.notify_all()
+
+    def _check_capacity(self):
+        if self.checking + self.waiting + self.active >= self.capacity:
             self.rejected += 1
             raise QueueFull
+
+    @asynccontextmanager
+    async def retrieve(self):
+        self._check_capacity()
         queued_at = perf_counter()
         self.admitted += 1
         self.waiting += 1
@@ -58,7 +72,8 @@ class RagScheduler:
             try:
                 await self.changed.wait_for(
                     lambda: self.embed_active < self.embed_limit
-                    and (realtime or not (self.waiting or self.realtime_embed_waiting or self.background_active))
+                    and (realtime or not (self.checking or self.waiting or self.active
+                                          or self.realtime_embed_waiting or self.background_active))
                 )
                 self.embed_active += 1
                 self.background_active += int(not realtime)
@@ -81,7 +96,7 @@ class RagScheduler:
 
     def stats(self):
         return {
-            "capacity": self.capacity, "waiting": self.waiting, "active": self.active,
+            "capacity": self.capacity, "checking_readiness": self.checking, "waiting": self.waiting, "active": self.active,
             "peak_waiting": self.peak_waiting, "admitted": self.admitted, "started": self.started,
             "completed_or_released": self.finished, "rejected": self.rejected,
             "embedding_active": self.embed_active, "background_embedding_active": self.background_active,

@@ -1,0 +1,41 @@
+# Start under its own Compose project. Existing campus Business and Answer use the
+# loopback endpoints and a dedicated private database, queue, spool and bucket.
+name: interviewmate-personal-rag
+services:
+  retrieval:
+    build:
+      context: .
+      dockerfile: Dockerfile.rag
+      target: rag-api
+    image: interviewmate-personal-retrieval:v1
+    env_file: ${IM_PERSONAL_RETRIEVAL_ENV:?set the retrieval role environment file}
+    environment:
+      RAG_HYBRID: '1'
+      RAG_READ_ONLY: '1'
+      RAG_MIN_SCORE: '0.6'
+    command: ["uvicorn", "rag.service:app", "--host", "127.0.0.1", "--port", "${IM_PERSONAL_RAG_PORT:-19232}", "--workers", "1", "--no-access-log"]
+    network_mode: ${IM_PERSONAL_RAG_NETWORK_MODE:-host}
+    restart: unless-stopped
+    cpus: 2
+    mem_limit: 2g
+  indexer:
+    build:
+      context: .
+      dockerfile: Dockerfile.rag
+      target: document-worker
+    image: interviewmate-personal-indexer:v1
+    env_file: ${IM_PERSONAL_WORKER_ENV:?set the worker role environment file}
+    environment:
+      RAG_INTERNAL_URL: http://127.0.0.1:${IM_PERSONAL_RAG_PORT:-19232}
+      RAG_UPLOAD_DIR: /data/knowledge-spool
+      RAG_UPLOAD_VISION: '1'
+      RAG_CHUNK_OVERLAP: '100'
+      RAG_MAX_CHUNKS: '800'
+    command: ["celery", "-A", "rag.tasks", "worker", "--concurrency=1", "--loglevel=INFO"]
+    volumes:
+      - ${IM_RAG_SPOOL_DIR:?set a directory dedicated to this library}:/data/knowledge-spool
+    network_mode: ${IM_PERSONAL_RAG_NETWORK_MODE:-host}
+    depends_on: [retrieval]
+    restart: unless-stopped
+    cpus: 2
+    mem_limit: 2g

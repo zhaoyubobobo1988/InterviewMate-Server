@@ -19,7 +19,7 @@ from api_common import ClientGone, while_connected
 
 from .models import DocumentBatch, DocumentKind, ModelUnavailable, PoolingModels, RagQuery, TOP_CANDIDATES
 from .scheduler import QueueFull, RagScheduler
-from .storage import CONTENT_TYPES, DocumentConflict, DocumentMissing, KnowledgeStore, MAX_FILE_BYTES, ObjectStore
+from .storage import CONTENT_TYPES, DocumentConflict, DocumentMissing, KnowledgeStore, MAX_FILE_BYTES, ObjectStore, record_query_timings
 from . import lexical
 
 logger = logging.getLogger(__name__)
@@ -56,7 +56,8 @@ class RagRuntime:
         timings = {}
         sources = []
         before = perf_counter()
-        ready = await self.store.has_ready(user)
+        async with self.scheduler.checking_readiness():
+            ready = await self.store.has_ready(user)
         timings["check_ready"] = (perf_counter() - before) * 1000
         if ready:
             async with self.scheduler.retrieve() as wait:
@@ -66,13 +67,15 @@ class RagRuntime:
                     before = perf_counter()
                     embedding = (await self.models.embed([query.question], query=True))[0]
                     timings["embedding_request"] = (perf_counter() - before) * 1000
-                before = perf_counter()
-                rows = await self.store.nearest(user, embedding)
-                timings["pgvector"] = (perf_counter() - before) * 1000
-                if self.hybrid:
+                with record_query_timings(timings):
                     before = perf_counter()
-                    lexical_rows = await self.store.lexical_candidates(user, query.question)
-                    timings["lexical"] = (perf_counter() - before) * 1000
+                    rows = await self.store.nearest(user, embedding)
+                    timings["pgvector"] = (perf_counter() - before) * 1000
+                    if self.hybrid:
+                        before = perf_counter()
+                        lexical_rows = await self.store.lexical_candidates(user, query.question)
+                        timings["lexical"] = (perf_counter() - before) * 1000
+                if self.hybrid:
                     before = perf_counter()
                     rows = lexical.rrf_fuse([rows, lexical_rows], TOP_CANDIDATES)
                     timings["fusion"] = (perf_counter() - before) * 1000
@@ -82,6 +85,8 @@ class RagRuntime:
                         before = perf_counter()
                         sources = await self.models.rerank(query.question, rows, self.min_score)
                         timings["reranker_request"] = (perf_counter() - before) * 1000
+                if sources and not await self.store.has_ready(user, source_revisions=[s.revision_id for s in sources]):
+                    sources, ready = [], False
         timings["total"] = (perf_counter() - started) * 1000
         return {
             "request_id": query.request_id, "sources": sources, "timings_ms": timings,
@@ -100,16 +105,18 @@ async def lifespan(application: FastAPI):
     if not token:
         raise ValueError("RAG_INTERNAL_TOKEN must not be empty")
     application.state.authorization = f"Bearer {token}".encode()
-    store = KnowledgeStore.from_env()
+    store = KnowledgeStore.from_env(default_max_size=16)
     application.state.objects = None if os.environ.get("RAG_READ_ONLY") == "1" else ObjectStore()
     scheduler = RagScheduler(
         capacity=int(os.environ.get("RAG_REALTIME_CAPACITY", "1600")),
-        pipelines=int(os.environ.get("RAG_PIPELINES", "32")),
-        embedding=int(os.environ.get("RAG_EMBEDDING_CONCURRENCY", "8")),
-        reranking=int(os.environ.get("RAG_RERANK_CONCURRENCY", "8")),
+        pipelines=int(os.environ.get("RAG_PIPELINES", "64")),
+        embedding=int(os.environ.get("RAG_EMBEDDING_CONCURRENCY", "32")),
+        reranking=int(os.environ.get("RAG_RERANK_CONCURRENCY", "32")),
     )
     async with store.pool, httpx.AsyncClient(
-        timeout=httpx.Timeout(90, connect=3), trust_env=False,
+        timeout=httpx.Timeout(90, connect=3),
+        limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
+        trust_env=False,
     ) as clients:
         await store.pool.wait()
         models = PoolingModels(clients, os.environ["RAG_EMBEDDING_URL"], os.environ["RAG_RERANKER_URL"])

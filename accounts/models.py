@@ -124,3 +124,38 @@ class MinuteLedger(models.Model):
         db_table = '"interviewmate"."minute_ledger"'
         verbose_name = "额度流水"
         verbose_name_plural = "额度流水"
+
+
+class KnowledgeRevision(models.Model):
+    revision_id = models.UUIDField(primary_key=True)
+    user_id = models.TextField()
+    document_id = models.UUIDField()
+    filename = models.TextField()
+    index_status = models.TextField()
+    kind = models.TextField()
+    chunk_count = models.IntegerField()
+    size_bytes = models.BigIntegerField(null=True)
+    attempt = models.SmallIntegerField()
+    error_code = models.TextField(null=True)
+    created_at = models.DateTimeField()
+
+    class Meta:
+        managed = False
+        db_table = '"interviewmate_rag"."knowledge_revisions"'
+        verbose_name_plural = "知识库文档版本"
+
+
+class KnowledgeProcessingError(models.Model):
+    id = models.BigAutoField(primary_key=True)
+    user_id = models.TextField()
+    document_id = models.UUIDField()
+    revision_id = models.UUIDField()
+    attempt = models.SmallIntegerField()
+    error_code = models.TextField()
+    will_retry = models.BooleanField()
+    created_at = models.DateTimeField()
+
+    class Meta:
+        managed = False
+        db_table = '"interviewmate_rag"."processing_errors"'
+        verbose_name_plural = "知识库处理异常"

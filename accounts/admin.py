@@ -5,6 +5,7 @@ from uuid import uuid4
 from asgiref.sync import async_to_sync
 from django import forms
 from django.contrib import admin, messages
+from django.conf import settings
 from django.core import signing
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.http import Http404, HttpResponseNotAllowed, HttpResponseRedirect
@@ -15,7 +16,7 @@ from django.utils.html import format_html
 from django.views.decorators.debug import sensitive_post_parameters
 
 from .lifecycle_forms import TemporaryPasswordForm, VerifiedActionForm
-from .models import DeviceBinding, MinuteLedger, User
+from .models import DeviceBinding, KnowledgeProcessingError, KnowledgeRevision, MinuteLedger, User
 from .store import AccountError
 
 
@@ -28,6 +29,54 @@ class ReadOnlyAdmin(admin.ModelAdmin):
 
     def has_delete_permission(self, request, obj=None):
         return False
+
+
+class KnowledgeAdmin(ReadOnlyAdmin):
+    search_fields = ("=user_id", "=document_id", "=revision_id")
+    ordering = ("-created_at",)
+
+    def get_queryset(self, request):
+        queryset = super().get_queryset(request)
+        return queryset.using("knowledge") if "knowledge" in settings.DATABASES else queryset
+
+    def has_view_permission(self, request, obj=None):
+        app = getattr(request, "scope", {}).get("app")
+        return bool(app and getattr(app.state, "knowledge", None)) and super().has_view_permission(request, obj)
+
+
+@admin.register(KnowledgeRevision)
+class KnowledgeRevisionAdmin(KnowledgeAdmin):
+    list_display = ("filename", "user_id", "index_status", "chunk_count", "size_bytes", "attempt", "error_code")
+    list_filter = ("index_status", "kind")
+    search_fields = (*KnowledgeAdmin.search_fields, "filename")
+    actions = ("retry_failed",)
+
+    @admin.action(permissions=["retry"], description="重新处理所选失败版本")
+    def retry_failed(self, request, queryset):
+        from rag.scheduler import QueueFull
+        from rag.storage import DocumentConflict, DocumentMissing
+
+        knowledge = request.scope["app"].state.knowledge
+        count = 0
+        for row in queryset.filter(index_status="failed"):
+            try:
+                async_to_sync(knowledge.store.retry_document)(row.user_id, row.document_id, row.revision_id)
+            except (DocumentConflict, DocumentMissing):
+                continue
+            except QueueFull:
+                self.message_user(request, "处理队列已满", level=messages.WARNING)
+                break
+            count += 1
+        self.message_user(request, f"已重新排队 {count} 个版本")
+
+    def has_retry_permission(self, request):
+        return request.user.has_perm("accounts.change_knowledgerevision")
+
+
+@admin.register(KnowledgeProcessingError)
+class KnowledgeErrorAdmin(KnowledgeAdmin):
+    list_display = ("created_at", "user_id", "document_id", "error_code", "attempt", "will_retry")
+    list_filter = ("error_code", "will_retry")
 
 
 class GrantMinutesForm(forms.Form):

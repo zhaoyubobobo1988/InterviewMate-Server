@@ -4,13 +4,15 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
 import wave
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, asynccontextmanager
 from pathlib import Path
 from time import monotonic
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
 
 import httpx
@@ -81,10 +83,14 @@ class ArchiveHTTPTests(unittest.TestCase):
                         "settings": {"systemPrompt": "private-prompt", "styleName": "简短"}}
         self.rows = []
 
-        async def store_event(event, wav):
+        def store_event(event, wav):
             self.rows.append((event, wav))
+            return True, "published"
 
-        self.write = AsyncMock(side_effect=store_event)
+        self.write = Mock(side_effect=store_event)
+        spool = SimpleNamespace(publish=self.write, sweep_tmp=Mock())
+        self.stack.enter_context(patch("accounts.archive_capture.from_env", return_value=spool))
+        self.notify = self.stack.enter_context(patch("accounts.archive_capture.kick_publish"))
 
         class AuthError(Exception):
             def __init__(self, code="interview_not_found", status=404):
@@ -101,7 +107,6 @@ class ArchiveHTTPTests(unittest.TestCase):
                                      authorize_login=AsyncMock(return_value=self.user_id))
         self.stack.enter_context(patch.dict(sys.modules, {
             "accounts.store": SimpleNamespace(open_store=resource(self.store), AccountError=AuthError),
-            "accounts.archive_sink": SimpleNamespace(open_archive_sink=resource(SimpleNamespace(write=self.write))),
         }))
         self.engine = SimpleNamespace(transcribe=lambda **kwargs: [SimpleNamespace(text="识别内容", language="Chinese")])
         self.stack.enter_context(patch.object(asr, "load_model", return_value=self.engine))
@@ -124,9 +129,6 @@ class ArchiveHTTPTests(unittest.TestCase):
     def client(self, app):
         return self.stack.enter_context(TestClient(app))
 
-    def drain(self, client):
-        client.portal.call(client.app.state.archive_queue.jobs.join)
-
     def test_verified_asr_upload_retries_and_errors(self):
         client = self.client(asr.app)
         raw = wav_bytes()
@@ -134,7 +136,7 @@ class ArchiveHTTPTests(unittest.TestCase):
                 "prompt": "The following words may appear in the audio: Kafka, PostgreSQL"}
         files = {"file": ("actual.wav", raw, "audio/wav")}
         response = client.post("/v1/audio/transcriptions", files=files, data=form,
-                               headers={**self.headers, "X-Client-Version": "0.1.0"})
+                               headers={**self.headers, "X-Client-Version": "0.1.0", "X-Audio-Segment-No": "3"})
         self.assertEqual(response.status_code, 200, response.text)
         error = client.post("/v1/audio/transcriptions", files=files, headers=self.headers,
                             data={**form, "model": "invalid"})
@@ -142,8 +144,9 @@ class ArchiveHTTPTests(unittest.TestCase):
         denied = client.post("/v1/audio/transcriptions", files=files, data=form,
                              headers={**self.headers, "X-Interview-Session-Id": str(uuid4())})
         self.assertEqual(denied.status_code, 404)
-        self.drain(client)
         (success, original), (failed, attempted) = self.rows
+        self.assertEqual(success["segment_no"], 3)
+        self.assertNotIn("segment_no", failed)
         self.assertEqual(original, raw)
         self.assertEqual(attempted, raw)
         self.assertEqual((success["user_id"], success["interview_session_id"], success["question_id"]),
@@ -182,7 +185,6 @@ class ArchiveHTTPTests(unittest.TestCase):
             self.assertEqual(messages[0]["status"], 499)
 
         client.portal.call(run)
-        self.drain(client)
         (event, wav), = self.rows
         self.assertEqual((event["status"], event["error_code"], wav), ("interrupted", "client_disconnected", raw))
         self.assertIsNone(event["source"])
@@ -192,25 +194,28 @@ class ArchiveHTTPTests(unittest.TestCase):
         client = self.client(asr.app)
         queue = asr.app.state.archive_queue
         queue.max_items = 1
-        entered, released = asyncio.Event(), asyncio.Event()
+        entered, released = threading.Event(), threading.Event()
 
-        async def slow_write(event, wav):
+        def slow_write(event, wav):
             entered.set()
-            await released.wait()
+            if not released.wait(5):
+                raise TimeoutError("test never released the local write")
+            return True, "published"
 
         self.write.side_effect = slow_write
         files = {"file": ("speech.wav", wav_bytes(), "audio/wav")}
-        try:
-            first = client.post("/v1/audio/transcriptions", files=files, headers=self.headers)
-            client.portal.call(entered.wait)
-            second = client.post("/v1/audio/transcriptions", files=files, headers=self.headers)
-            self.assertEqual((first.status_code, second.status_code), (200, 200))
-            self.assertEqual(second.json()["text"], "识别内容")
-            self.assertEqual(self.store.authorize_interview.await_count, 4)
-        finally:
-            client.portal.call(released.set)
-            self.drain(client)
-        self.write.assert_awaited_once()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            first = executor.submit(client.post, "/v1/audio/transcriptions", files=files, headers=self.headers)
+            try:
+                self.assertTrue(entered.wait(3))
+                second = client.post("/v1/audio/transcriptions", files=files, headers=self.headers)
+                self.assertEqual(second.status_code, 200)
+                self.assertEqual(second.json()["text"], "识别内容")
+            finally:
+                released.set()
+            self.assertEqual(first.result(timeout=3).status_code, 200)
+        self.assertEqual(self.store.authorize_interview.await_count, 4)
+        self.write.assert_called_once()
 
     def test_asr_waiting_at_old_deadline_continues_original_job_after_grant(self):
         client = self.client(asr.app)
@@ -256,7 +261,6 @@ class ArchiveHTTPTests(unittest.TestCase):
             response = client.post("/v1/audio/transcriptions", files={"file": ("speech.wav", wav_bytes())}, headers=self.headers)
         self.assertEqual((response.status_code, response.json()["detail"]["code"]), (409, "balance_exhausted"))
         self.assertTrue(cancelled.is_set())
-        self.drain(client)
         (row, _), = self.rows
         self.assertEqual((row["status"], row["error_code"]), ("failed", "balance_exhausted"))
 
@@ -364,7 +368,6 @@ class ArchiveHTTPTests(unittest.TestCase):
         self.assertIn('"delta":"tail"', response.text)
         self.assertIn('"code":"invalid_session"', response.text)
         self.assertNotIn('"type":"done"', response.text)
-        self.drain(client)
         (row, _), = self.rows
         self.assertEqual((row["answer"], row["error_code"]), ("firsttail", "invalid_session"))
 
@@ -376,7 +379,6 @@ class ArchiveHTTPTests(unittest.TestCase):
         self.reply = lambda: httpx.Response(429, text="provider-secret")
         second = client.post(url, json={**self.payload, "question": "第二题"}, headers=self.headers)
         self.assertIn("ai_http_429", second.text)
-        self.drain(client)
         (success, wav), (failed, _) = self.rows
         self.assertIsNone(wav)
         self.assertEqual(self.upstream_requests[1]["messages"], [
@@ -405,7 +407,6 @@ class ArchiveHTTPTests(unittest.TestCase):
         self.write.side_effect = OSError("provider-secret")
         with self.assertLogs("accounts.archive_capture", "ERROR") as logs:
             response = client.post("/v1/answers/stream", json=self.payload, headers=self.headers)
-            self.drain(client)
         self.assertEqual(response.status_code, 200)
         self.assertIn('"type":"done"', response.text)
         self.assertNotIn("provider-secret", str(logs.output))
@@ -417,9 +418,44 @@ class ArchiveHTTPTests(unittest.TestCase):
         self.ai.api_key = ""
         error = client.post("/v1/answers", json=self.payload, headers=self.headers)
         self.assertEqual(error.status_code, 503)
-        self.drain(client)
         (event, _), = self.rows
         self.assertEqual((event["status"], event["error_code"], event["style"]), ("failed", "ai_unavailable", "简短"))
+
+    def test_campus_legacy_protocol_is_retired_before_queue_or_sqlite(self):
+        self.stack.enter_context(patch.dict(os.environ, {
+            "RAG_INTERNAL_URL": "http://rag.invalid", "RAG_INTERNAL_TOKEN": "test-only",
+        }))
+        os.environ.pop("ANSWER_CONTEXT_DB", None)
+        connect = self.stack.enter_context(patch("sqlite3.connect", side_effect=AssertionError("campus SQLite")))
+        client = self.client(answer_worker.app)
+        self.assertFalse(hasattr(client.app.state, "contexts"))
+        old = {"question": "第一题", "contextId": "old-id"}
+        for path, params in [
+            ("/v1/answer-context", {"json": self.payload["settings"]}),
+            ("/v1/audio/answers", {"files": {"file": ("test.wav", wav_bytes(), "audio/wav")},
+                                   "data": {"contextId": "old-id"}}),
+            ("/v1/answers", {"json": old}),
+            ("/v1/answers/stream", {"json": {**old, "knowledge_mode": "server"}}),
+            ("/v1/answers/stream", {"json": {**old, "settings": self.payload["settings"]}}),
+        ]:
+            with self.subTest(path=path):
+                self.assertEqual(client.post(path, **params).status_code, 401)
+                retired = client.post(path, headers=self.headers, **params)
+                self.assertEqual((retired.status_code, retired.json()["detail"]["code"]),
+                                 (410, "answer_protocol_retired"))
+        for payload in ({"question": "问题"}, {"question": "问题", "settings": {}},
+                        {"question": "问题", "settings": {"styleName": 3, "systemPrompt": ""}}):
+            response = client.post("/v1/answers/stream", headers=self.headers, json=payload)
+            self.assertEqual((response.status_code, response.json()["detail"]["code"]),
+                             (422, "invalid_answer_settings"))
+        invalid_question = client.post("/v1/answers", headers=self.headers, json={**self.payload, "question": ""})
+        self.assertEqual(invalid_question.status_code, 422)
+        self.assertIsInstance(invalid_question.json()["detail"], list)
+        for mode in ("local", "server"):
+            client.app.state.rag = SimpleNamespace(retrieve=AsyncMock(return_value=([], "no_evidence", {})))
+            response = client.post("/v1/answers", headers=self.headers, json={**self.payload, "knowledge_mode": mode})
+            self.assertIn('"type":"done"', response.text)
+        connect.assert_not_called()
 
     def test_disconnected_sse_records_partial_body_and_releases_capacity(self):
         client = self.client(answer_worker.app)
@@ -440,7 +476,6 @@ class ArchiveHTTPTests(unittest.TestCase):
             await disconnecting_request(answer_worker.app, request, emitted, send)
 
         client.portal.call(disconnect_after_first_delta)
-        self.drain(client)
         (event, _), = self.rows
         self.assertEqual((event["status"], event["error_code"], event["answer"]),
                          ("interrupted", "client_disconnected", "partial"))
@@ -450,21 +485,15 @@ class ArchiveHTTPTests(unittest.TestCase):
     def test_existing_rag_result_captures_counts_and_timings_without_documents(self):
         self.stack.enter_context(patch.dict(os.environ, {"RAG_INTERNAL_URL": "http://rag.invalid", "RAG_INTERNAL_TOKEN": "secret"}))
         client = self.client(answer_worker.app)
-        context = client.post("/v1/answer-context", headers=self.headers, json={
-            **self.payload["settings"], "knowledge": {"enabled": False, "strict": False, "topK": 1, "chunks": []},
-        })
-        self.assertEqual(context.status_code, 200, context.text)
         sources = [{"text": "private-document"}]
         gateway = SimpleNamespace(retrieve=AsyncMock(side_effect=[
             (sources, "grounded", {"total": 8.5, "reranker_request": 2.5}),
             ([], "no_evidence", {"total": 2.0}),
         ]))
         answer_worker.app.state.rag = gateway
-        payload = {"question": "问题", "contextId": context.json()["contextId"],
-                   "knowledge_mode": "server", "question_id": self.question_id}
+        payload = {**self.payload, "knowledge_mode": "server"}
         for _ in range(2):
             self.assertEqual(client.post("/v1/answers", json=payload, headers=self.headers).status_code, 200)
-        self.drain(client)
         (hit, _), (fallback, _) = self.rows
         metrics = hit["metrics"]
         self.assertTrue(metrics["rag_requested"] and metrics["rag_hit"])
@@ -476,33 +505,43 @@ class ArchiveHTTPTests(unittest.TestCase):
 
 
 class ArchiveBoundsTests(unittest.IsolatedAsyncioTestCase):
-    async def test_active_write_holds_count_and_byte_budget_until_bounded_shutdown(self):
-        entered = asyncio.Event()
+    async def test_active_write_holds_count_and_byte_budget_until_persisted(self):
+        entered, released = threading.Event(), threading.Event()
 
-        async def stall(event, wav):
+        def stall(event, wav):
             entered.set()
-            await asyncio.Event().wait()
+            if not released.wait(4):
+                raise TimeoutError("test never released the local write")
+            return True, "published"
 
-        queue = ArchiveQueue(SimpleNamespace(write=stall), max_items=1, max_bytes=512)
-        fields = {"request_id": "r", "kind": "answer", "metrics": {}, "status": "success"}
+        queue = ArchiveQueue(SimpleNamespace(publish=stall), max_items=1, max_bytes=512)
+        fields = {"archive_id": str(uuid4()), "request_id": "r", "kind": "answer", "metrics": {}, "status": "success"}
         self.assertIsNone(queue.begin(fields, 600))
         attempt = queue.begin(dict(fields))
-        attempt.finish()
-        await asyncio.wait_for(entered.wait(), 1)
-        self.assertIsNone(queue.begin(fields))
-        await asyncio.wait_for(queue.close(drain_seconds=0.01), 1)
+        with patch("accounts.archive_capture.kick_publish") as notify:
+            write = asyncio.create_task(attempt.finish())
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+                self.assertIsNone(queue.begin(fields))
+            finally:
+                released.set()
+            self.assertTrue(await asyncio.wait_for(write, 2))
+            notify.assert_called_once_with(fields["archive_id"])
+        await queue.close()
         self.assertFalse(queue.pending)
         self.assertEqual(queue.pending_bytes, 0)
-        self.assertTrue(queue.worker.done())
+        self.assertIsNone(queue.begin(fields))
 
     async def test_oversize_stream_drops_capture_and_frees_budget_for_next_request(self):
-        sink = SimpleNamespace(write=AsyncMock())
+        sink = SimpleNamespace(publish=Mock(return_value=(True, "published")))
         queue = ArchiveQueue(sink, max_items=3, max_bytes=512)
-        fields = {"request_id": "r", "kind": "answer", "metrics": {}, "status": "success"}
+        fields = {"archive_id": str(uuid4()), "request_id": "r", "kind": "answer", "metrics": {}, "status": "success"}
         attempt = queue.begin(dict(fields))
         attempt.observe_answer({"type": "delta", "delta": "大" * 200})
-        attempt.finish()
-        queue.begin(dict(fields)).finish()
+        with patch("accounts.archive_capture.kick_publish") as notify:
+            self.assertFalse(await attempt.finish())
+            self.assertTrue(await queue.begin(dict(fields)).finish())
+            notify.assert_called_once()
         await queue.close()
-        sink.write.assert_awaited_once()
+        sink.publish.assert_called_once()
         self.assertEqual(queue.pending_bytes, 0)

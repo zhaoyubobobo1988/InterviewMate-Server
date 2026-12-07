@@ -181,12 +181,17 @@ def extract_revision(data, job, directory):
              "--input",str(source),"--out",str(target),"--filename="+job["filename"],
              "--document-id",str(job["document_id"]),"--revision-id",str(job["revision_id"]),
              "--limit",str(MAX_CHUNKS)]
-    if _vision_mode_for(data)!="off":
+    personal_vision = job.get("local_upload") and os.environ.get("RAG_UPLOAD_VISION") == "1"
+    if personal_vision or (not job.get("local_upload") and _vision_mode_for(data)!="off"):
         command.append("--vision")
-    if kind=="pdf" and os.environ.get("RAG_PDF_CORRECTIONS"):
+    if kind=="pdf" and not job.get("local_upload") and os.environ.get("RAG_PDF_CORRECTIONS"):
         command.extend(["--corrections",os.environ["RAG_PDF_CORRECTIONS"]])
+    env = _subprocess_env()
+    if job.get("local_upload"):
+        # Scope image descriptions to this private revision, including temporary files.
+        env["RAG_VISION_CACHE_DIR"] = str(directory / "vision-cache")
     try:
-        result=subprocess.run(command,env=_subprocess_env(),capture_output=True,
+        result=subprocess.run(command,env=env,capture_output=True,
                               timeout=int(os.environ.get("RAG_PDF_TIMEOUT_SECONDS","7200")))
     except subprocess.TimeoutExpired as exc:
         raise TransientDocumentError("preprocessing_timeout") from exc

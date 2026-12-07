@@ -1,0 +1,10 @@
+# Default API-key deployment. Campus operators select compose.yaml explicitly.
+services:
+  asr:
+    environment:
+      ANSWER_CONTEXT_DB: /data/answer-context.sqlite3
+    volumes:
+      - answer-contexts:/data
+
+volumes:
+  answer-contexts:

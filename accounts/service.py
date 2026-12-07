@@ -1,17 +1,14 @@
 """Django ASGI entry point and lifetime of the shared account pool."""
 
-import asyncio
 import logging
 import os
-from contextlib import asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager
 
 from django.core.asgi import get_asgi_application
-from psycopg import OperationalError
-from psycopg_pool import PoolTimeout
 from starlette.applications import Starlette
-from starlette.routing import Mount
+from starlette.responses import JSONResponse
+from starlette.routing import Mount, Route
 
-from .archive_cleanup import sweep_archive_objects
 from .archive_sink import audio_storage
 from .store import open_store
 
@@ -19,13 +16,16 @@ from .store import open_store
 logger = logging.getLogger(__name__)
 
 
-async def sweep_disconnected(store):
-    while True:
-        await asyncio.sleep(1)
-        try:
-            await store.sweep_interviews()
-        except (OperationalError, PoolTimeout):
-            logger.exception("Could not settle disconnected interviews")
+async def health(request):
+    """Per-worker liveness/readiness probe; no business state is cached here."""
+    store = request.app.state.accounts
+    try:
+        async with store.pool.connection() as db:
+            await db.execute("SELECT 1")
+    except Exception:
+        return JSONResponse({"status": "unavailable", "database": "down"}, status_code=503)
+    return JSONResponse({"status": "ok", "database": "up", "workers": "independent"},
+                        headers={"X-Worker-Pid": str(os.getpid())})
 
 
 def create_app(database_url=None, *, clock=None):
@@ -34,36 +34,34 @@ def create_app(database_url=None, *, clock=None):
 
     @asynccontextmanager
     async def lifespan(application):
-        async with open_store(database_url or os.environ["IM_ACCOUNTS_DATABASE_URL"], clock=clock) as store:
+        async with open_store(database_url or os.environ["IM_ACCOUNTS_DATABASE_URL"], clock=clock, max_size=8) as store, AsyncExitStack() as resources:
             application.state.accounts = store
-            tasks = [asyncio.create_task(sweep_disconnected(store))]
             audio = None
             knowledge = None
             try:
                 if os.environ.get("RAG_UPLOAD_DIR"):
                     from .knowledge import CampusKnowledge
 
-                    knowledge = CampusKnowledge(store.pool)
-                    tasks.append(asyncio.create_task(knowledge.deliver()))
+                    pool = store.pool
+                    if management_url := os.environ.get("RAG_MANAGEMENT_DATABASE_URL"):
+                        from psycopg.rows import dict_row
+                        from psycopg_pool import AsyncConnectionPool
+
+                        pool = await resources.enter_async_context(AsyncConnectionPool(
+                            management_url, open=False, min_size=1, max_size=4, kwargs={"row_factory": dict_row},
+                        ))
+                    knowledge = CampusKnowledge(pool)
                 application.state.knowledge = knowledge
                 try:
                     audio = audio_storage()
                 except (KeyError, ValueError) as error:
                     logger.error("Archive object storage configuration is incomplete (%s)", type(error).__name__)
                 application.state.archive_audio = audio
-                if audio:
-                    tasks.append(asyncio.create_task(sweep_archive_objects(store.pool, audio)))
                 yield
             finally:
-                for task in tasks:
-                    task.cancel()
-                for task in tasks:
-                    with suppress(asyncio.CancelledError):
-                        await task
                 if audio:
                     audio[0].close()
                 if knowledge:
-                    knowledge.broker.close()
                     knowledge.objects.client.close()
 
-    return Starlette(routes=[Mount("/", app=django_app)], lifespan=lifespan)
+    return Starlette(routes=[Route("/health", health), Mount("/", app=django_app)], lifespan=lifespan)

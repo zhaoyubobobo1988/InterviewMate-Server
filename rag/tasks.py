@@ -1,4 +1,8 @@
-"""Campus indexing worker. Start once with celery -A rag.tasks worker --concurrency=1."""
+"""Campus indexing worker (prefork). Start with -Q interviewmate.knowledge.
+
+Each task owns its asyncio loop and small PostgreSQL pool.  Nothing is shared
+across the prefork boundary; the PostgreSQL claim/lease remains authoritative.
+"""
 
 import asyncio
 

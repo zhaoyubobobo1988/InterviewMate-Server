@@ -166,6 +166,7 @@ class AnswerRequest(QuestionRequest):
 
 class CampusAnswerRequest(QuestionRequest):
     settings: AnswerSettings
+    knowledge_mode: Literal["local", "server"] = "local"
 
 
 # --------------------------------------------------------------------------- #
@@ -229,7 +230,7 @@ class AnswerContext:
 
 
 class ContextStore:
-    """Durable, immutable context versions owned by the authenticated user."""
+    """Immutable snapshots for the legacy API-key deployment."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -381,7 +382,7 @@ class AnswerService:
                 timeout=httpx.Timeout(60.0, connect=10.0),
                 limits=httpx.Limits(
                     max_connections=int(os.environ.get("ANSWER_HTTP_MAX_CONNECTIONS", "50")),
-                    max_keepalive_connections=int(os.environ.get("ANSWER_HTTP_MAX_KEEPALIVE", "5")),
+                    max_keepalive_connections=int(os.environ.get("ANSWER_HTTP_MAX_KEEPALIVE", "50")),
                 ),
             )
 

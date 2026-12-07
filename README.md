@@ -85,11 +85,11 @@ registry.json 只保存摘要与启用状态；通过临时文件原子替换，
 
 Nginx 统一接入。ASR 进程提供 POST /v1/audio/transcriptions 和 WS /v1/audio/live，其内部只初始化一次 vLLM。实时上传每帧 100 ms，提交后返回一次最终转写。录音请求接受 question_id，响应同时携带 question_id 和 ASR request_id。
 
-Answer 进程接受 POST /v1/answer-context、POST /v1/answers 和 POST /v1/answers/stream。每条 SSE 带 question_id、answer_request_id 和提交的 ASR request_id。回答保持 queued → start → knowledge → delta → done 或 error 的顺序。旧客户端可继续调用 POST /v1/audio/answers，该入口将 WAV 交给独立 ASR 进程，再在同一 SSE 流发出转写和回答。
+校园客户端先提交转写，然后将本题和回答设置一起 POST 到 `/v1/answers/stream`。`/v1/answers` 接受相同请求。每条 SSE 携带 question_id、answer_request_id 和已提交的 ASR request_id。个人资料开启时额外传 `knowledge_mode=server`。校园协议、发布顺序及回滚见 [校园 Answer 发布说明](docs/campus-stateless-answer.md)。
 
 每个 Answer 进程默认允许 50 道题执行、75 道题等待及 50 条 DeepSeek HTTPX 连接。四进程合计最多 200 道题执行、300 道题等待及 200 条上游连接。新回答入口队满时返回 HTTP 503 和 answer_overloaded，已入队请求等待满 30 秒时通过 SSE 返回 answer_queue_timeout。容器内共用 8 CPU 配额。
 
-上下文按用户与 contextId 持久化至 /data/answer-context.sqlite3。Compose 的 answer-contexts 卷应在备份和重启时保留，每次更新会生成独立版本。目前旧版本需要随数据卷按部署方的保留策略管理。
+API 密钥直连部署支持 `POST /v1/answer-context`、contextId 和 `POST /v1/audio/answers`。默认 `docker compose` 自动加载 `compose.override.yaml`，继续使用原有 answer-contexts 卷。显式选择直连配置文件时一并指定 `-f compose.override.yaml`。校园部署显式选择 `-f compose.yaml`，由请求提供设置。
 
 ## 校内版账号和管理员后台
 
@@ -109,12 +109,12 @@ vLLM 设 `ASR_VLLM_GPU_MEMORY_UTILIZATION=0.28`，用于模型、推理以及 KV
 
 ```sh
 docker compose build asr
-docker compose -f compose.yaml -f compose.vllm.yaml config --quiet
-docker compose -f compose.yaml -f compose.vllm.yaml build asr
-docker compose -f compose.yaml -f compose.vllm.yaml up -d --no-deps --no-build asr
+docker compose -f compose.yaml -f compose.override.yaml -f compose.vllm.yaml config --quiet
+docker compose -f compose.yaml -f compose.override.yaml -f compose.vllm.yaml build asr
+docker compose -f compose.yaml -f compose.override.yaml -f compose.vllm.yaml up -d --no-deps --no-build asr
 ```
 
-就绪后 `GET /health` 返回 `backend: vllm`。需要切回固定批次时，用基础配置执行 `docker compose -f compose.yaml up -d --no-deps --no-build asr`。
+就绪后 `GET /health` 返回 `backend: vllm`。直连部署切回固定批次时执行 `docker compose up -d --no-deps --no-build asr`。
 
 ### 复跑混合音长
 
@@ -123,7 +123,7 @@ docker compose -f compose.yaml -f compose.vllm.yaml up -d --no-deps --no-build a
 ```sh
 AUDIO_DIR=/absolute/path/to/synthetic-wavs
 mkdir -p logs
-docker compose -f compose.yaml -f compose.vllm.yaml run -T --rm --no-deps \
+docker compose -f compose.yaml -f compose.override.yaml -f compose.vllm.yaml run -T --rm --no-deps \
   -v "$AUDIO_DIR:/audio:ro" asr sh -c '
     python /app/bench_vllm.py --model /models/Qwen3-ASR-1.7B \
       --input /audio --output /tmp/vllm-continuous.json >&2 &&

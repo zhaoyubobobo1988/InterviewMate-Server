@@ -40,7 +40,7 @@ def main() -> int:
         raise RuntimeError("Set IM_AI_AUTH_DATABASE_URL to a read-only account when enabling campus archives")
     ai_env.pop("IM_DJANGO_SECRET_KEY", None)
     for name in tuple(ai_env):
-        if name.startswith("RAG_") and name not in {"RAG_INTERNAL_URL", "RAG_INTERNAL_TOKEN"}:
+        if name.startswith("RAG_") and name not in {"RAG_INTERNAL_URL", "RAG_INTERNAL_TOKEN", "RAG_RETRIEVAL_TIMEOUT_SECONDS"}:
             ai_env.pop(name)
     asr_env = {key: value for key, value in ai_env.items()
                if not key.startswith("RAG_") and key not in ("AI_API_KEY", "AI_API_BASE_URL", "AI_MODEL")}
@@ -51,7 +51,7 @@ def main() -> int:
 
     children = []
     try:
-        if not os.environ.get("IM_ACCOUNTS_DATABASE_URL") or os.environ.get("RAG_INTERNAL_URL"):
+        if not ai_env.get("IM_ACCOUNTS_DATABASE_URL"):
             ContextStore(Path(os.environ.get("ANSWER_CONTEXT_DB", "data/answer-context.sqlite3")))
         children.append(subprocess.Popen([*uvicorn, "app:app", "--port", "8001", "--ws-max-size", "32768", *listen], env=asr_env))
         for port in range(9100, 9104):
