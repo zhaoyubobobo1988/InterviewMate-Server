@@ -21,7 +21,7 @@ from fastapi.testclient import TestClient
 import answer_worker
 import app as asr
 from accounts.archive_capture import ArchiveQueue
-from answers import AnswerService
+from answers import ANSWER_SYSTEM_PROMPT, AnswerService
 
 
 def resource(value):
@@ -381,9 +381,12 @@ class ArchiveHTTPTests(unittest.TestCase):
         self.assertIn("ai_http_429", second.text)
         (success, wav), (failed, _) = self.rows
         self.assertIsNone(wav)
-        self.assertEqual(self.upstream_requests[1]["messages"], [
-            {"role": "system", "content": "private-prompt"}, {"role": "user", "content": "第二题"},
-        ])
+        system, user = self.upstream_requests[1]["messages"]
+        self.assertEqual(system, {"role": "system", "content": ANSWER_SYSTEM_PROMPT})
+        self.assertEqual(user["role"], "user")
+        request_data = json.loads(user["content"])
+        self.assertEqual(request_data["style"]["preference"], "private-prompt")
+        self.assertEqual(request_data["question"], "第二题")
         self.assertEqual((success["status"], success["question"], success["answer"], success["style"]),
                          ("success", "第一题", " 回答", "简短"))
         self.assertEqual((success["request_id"], success["client_request_id"]),

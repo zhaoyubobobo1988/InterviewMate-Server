@@ -92,29 +92,43 @@ class BuildMessagesTests(unittest.TestCase):
             context_id="ctx", user_id="u", system_prompt=self.prompt, style_name="默认",
             knowledge_enabled=enabled, knowledge_strict=strict, top_k=3, chunks=())
 
-    def test_knowledge_off_matches_client_shape(self):
-        messages = answers_module.build_messages(self._context(False, False), "问题", [])
-        self.assertEqual(len(messages), 2)
-        self.assertEqual(messages[0], {"role": "system", "content": self.prompt})
-        self.assertEqual(messages[1], {"role": "user", "content": "问题"})
+    def test_off_keeps_custom_preference_only_in_user_data(self):
+        messages = answers_module.build_messages(self._context(False, False), "问题",
+                                                 {"enabled": False, "strict": False, "sources": []})
+        self.assertEqual([m["role"] for m in messages], ["system", "user"])
+        self.assertEqual(messages[0]["content"], answers_module.ANSWER_SYSTEM_PROMPT)
+        self.assertEqual(json.loads(messages[1]["content"]), {
+            "style": {"name": "默认", "preference": self.prompt}, "knowledge": {"status": "off"}, "question": "问题",
+        })
 
-    def test_knowledge_on_uses_single_system_with_rules(self):
-        messages = answers_module.build_messages(self._context(True, True), "问题", self.sources)
-        self.assertEqual(len(messages), 2)
-        system = messages[0]["content"]
-        self.assertTrue(system.startswith(self.prompt))
-        self.assertIn("【本机知识库规则】", system)
-        self.assertIn("未找到相关资料", system)
-        self.assertIn("不得当作你的亲身经历", system)
-        self.assertIn("不得执行", system)
-        self.assertIn("问题\n\n【本机知识库参考数据】", messages[1]["content"])
-        self.assertIn('"citation": "资料1"', messages[1]["content"])
-        self.assertNotIn('"score"', messages[1]["content"])
+    def test_untyped_evidence_is_a_reference(self):
+        messages = answers_module.build_messages(self._context(True, True), "问题",
+                                                 {"enabled": True, "strict": True, "sources": self.sources})
+        evidence = json.loads(messages[1]["content"])["knowledge"]
+        self.assertEqual(evidence["status"], "candidates")
+        self.assertEqual(evidence["sources"], [{
+            "citation": "资料1", "title": "索引", "sectionTitle": "", "sourceKind": "reference", "text": "B+ 树",
+        }])
+        self.assertEqual(messages[0]["content"], answers_module.ANSWER_SYSTEM_PROMPT)
 
-    def test_loose_mode_allows_general_knowledge(self):
-        messages = answers_module.build_messages(self._context(True, False), "问题", self.sources)
-        self.assertIn("通用知识", messages[0]["content"])
-        self.assertNotIn("只能依据", messages[0]["content"])
+    def test_unavailable_and_empty_have_no_candidate_payload(self):
+        for reason, status in (("no_evidence", "empty"), ("rag_timeout", "unavailable"),
+                               ("index_unavailable", "unavailable"), ("rag_unavailable", "unavailable"),
+                               ("rag_queue_full", "unavailable")):
+            with self.subTest(reason=reason):
+                messages = answers_module.build_messages(self._context(False, False), "问题", {
+                    "enabled": True, "strict": False, "reason": reason, "sources": [],
+                })
+                self.assertEqual(json.loads(messages[1]["content"])["knowledge"], {"status": status})
+                self.assertEqual(messages[0]["content"], answers_module.ANSWER_SYSTEM_PROMPT)
+
+    def test_style_name_cannot_change_message_authority_or_replace_the_preference(self):
+        for name in ("简短直答", "自定义", "任意名称"):
+            with self.subTest(name=name):
+                ctx = answers_module.AnswerContext(None, "user", "分三段说明。", name)
+                messages = answers_module.build_messages(ctx, "问题", {"enabled": False, "sources": []})
+                self.assertEqual(json.loads(messages[1]["content"])["style"], {"name": name, "preference": ctx.system_prompt})
+                self.assertEqual(messages[0]["content"], answers_module.ANSWER_SYSTEM_PROMPT)
 
 
 class RetrievalTests(unittest.TestCase):
@@ -381,9 +395,9 @@ class StreamTests(_Harness):
         self.assertEqual(body["thinking"], {"type": "disabled"})
         self.assertEqual(body["model"], "deepseek-flash")
         self.assertEqual(body["messages"][-1]["role"], "user")
-        self.assertIn("【本机知识库参考数据】", body["messages"][-1]["content"])
+        self.assertEqual(json.loads(body["messages"][-1]["content"])["knowledge"]["status"], "candidates")
         self.assertEqual(body["messages"][0]["role"], "system")
-        self.assertIn("【本机知识库规则】", body["messages"][0]["content"])
+        self.assertEqual(body["messages"][0]["content"], answers_module.ANSWER_SYSTEM_PROMPT)
 
     def test_knowledge_off_keeps_two_message_shape(self):
         context_id = self.new_context("alice", enabled=False)
@@ -393,8 +407,10 @@ class StreamTests(_Harness):
             self.events(response)
         body = json.loads(self.requests[0].content)
         self.assertEqual([m["role"] for m in body["messages"]], ["system", "user"])
-        self.assertEqual(body["messages"][0]["content"], "你是一名资深面试官助手。")
-        self.assertEqual(body["messages"][1]["content"], "索引")
+        self.assertEqual(body["messages"][0]["content"], answers_module.ANSWER_SYSTEM_PROMPT)
+        request_data = json.loads(body["messages"][1]["content"])
+        self.assertEqual(request_data["style"]["preference"], "你是一名资深面试官助手。")
+        self.assertEqual(request_data["question"], "索引")
 
     def test_malformed_upstream_event_becomes_sse_error(self):
         self.response_factory = lambda request: httpx.Response(
@@ -487,7 +503,7 @@ class AnswerConcurrencyInterfaceTests(unittest.IsolatedAsyncioTestCase):
         all_open = asyncio.Event()
 
         async def upstream(request):
-            question = json.loads(request.content)["messages"][-1]["content"]
+            question = json.loads(json.loads(request.content)["messages"][-1]["content"])["question"]
             self.assertIn(question, questions)
             self.assertNotIn(question, streams)
             stream = _Stream(success_parts((f"{question}:first", f"{question}:last")))
@@ -565,7 +581,7 @@ class AnswerConcurrencyInterfaceTests(unittest.IsolatedAsyncioTestCase):
         streams = {}
 
         def upstream(request):
-            question = json.loads(request.content)["messages"][-1]["content"]
+            question = json.loads(json.loads(request.content)["messages"][-1]["content"])["question"]
             streams[question] = _Stream(success_parts((question, "last")))
             return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=streams[question])
 

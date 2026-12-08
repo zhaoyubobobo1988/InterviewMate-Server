@@ -71,11 +71,11 @@ def test_four_answer_processes_keep_plain_requests_moving_during_rag_wait(tmp_pa
         @fixtures.post("/chat/completions")
         async def fake_model(request: Request):
             payload = await request.json()
-            if payload["messages"][-1]["content"] == "灯塔诊断屏的服务代码是什么？":
-                rules = payload["messages"][0]["content"]
-                assert "本次检索返回 0 条证据" in rules and "不猜测具体值" in rules
-            if payload["messages"][-1]["content"] == "plain":
-                assert "本次检索返回 0 条证据" not in payload["messages"][0]["content"]
+            data = json.loads(payload["messages"][-1]["content"])
+            if data["question"] == "灯塔诊断屏的服务代码是什么？":
+                assert data["knowledge"] == {"status": "empty"}
+            if data["question"] == "plain":
+                assert data["knowledge"] == {"status": "off"}
             value = "带参考" if "隔离样例片段" in payload["messages"][-1]["content"] else "普通回答"
             event = json.dumps({"choices": [{"delta": {"content": value}}]}, ensure_ascii=False)
             return StreamingResponse(iter((f"data: {event}\n\n", "data: [DONE]\n\n")), media_type="text/event-stream")
