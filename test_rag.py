@@ -217,7 +217,7 @@ def test_unavailable_reranker_does_not_return_unranked_candidates():
 
 def test_no_ready_index_bypasses_models_and_queue():
     class EmptyStore:
-        async def has_ready(self, user):
+        async def has_ready(self, user, *, source_revisions=()):
             assert user == "sample"
             return False
 
@@ -234,7 +234,7 @@ def test_rag_wait_does_not_reserve_answer_and_cancel_cleans_up():
             self.ready = asyncio.Event()
             self.cancelled = asyncio.Event()
 
-        async def retrieve(self, user, question, request_id):
+        async def retrieve(self, user, question, request_id, knowledge_version):
             self.ready.set()
             try:
                 await asyncio.Future()
@@ -248,7 +248,7 @@ def test_rag_wait_does_not_reserve_answer_and_cancel_cleans_up():
         stream = answer_worker.rag_answer_events(None, context, "question", gateway, "id", capacity)
         assert (await anext(stream))["stage"] == "rag"
         waiting = asyncio.create_task(anext(stream))
-        await gateway.ready.wait()
+        await asyncio.wait_for(gateway.ready.wait(), 2)
         ticket = capacity.reserve()
         assert ticket.done() and capacity.active == 1
         capacity.release(ticket)

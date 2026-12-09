@@ -454,9 +454,9 @@ class ArchiveHTTPTests(unittest.TestCase):
         invalid_question = client.post("/v1/answers", headers=self.headers, json={**self.payload, "question": ""})
         self.assertEqual(invalid_question.status_code, 422)
         self.assertIsInstance(invalid_question.json()["detail"], list)
-        for mode in ("local", "server"):
+        for mode in ("off", "server"):
             client.app.state.rag = SimpleNamespace(retrieve=AsyncMock(return_value=([], "no_evidence", {})))
-            response = client.post("/v1/answers", headers=self.headers, json={**self.payload, "knowledge_mode": mode})
+            response = client.post("/v1/answers", headers=self.headers, json={**self.payload, "knowledge_mode": mode, "knowledge_version": "generation-1" if mode == "server" else None})
             self.assertIn('"type":"done"', response.text)
         connect.assert_not_called()
 
@@ -488,13 +488,13 @@ class ArchiveHTTPTests(unittest.TestCase):
     def test_existing_rag_result_captures_counts_and_timings_without_documents(self):
         self.stack.enter_context(patch.dict(os.environ, {"RAG_INTERNAL_URL": "http://rag.invalid", "RAG_INTERNAL_TOKEN": "secret"}))
         client = self.client(answer_worker.app)
-        sources = [{"text": "private-document"}]
+        sources = [{"text": "private-document", "citation": "资料1", "title": "test.md"}]
         gateway = SimpleNamespace(retrieve=AsyncMock(side_effect=[
             (sources, "grounded", {"total": 8.5, "reranker_request": 2.5}),
             ([], "no_evidence", {"total": 2.0}),
         ]))
         answer_worker.app.state.rag = gateway
-        payload = {**self.payload, "knowledge_mode": "server"}
+        payload = {**self.payload, "knowledge_mode": "server", "knowledge_version": "generation-1"}
         for _ in range(2):
             self.assertEqual(client.post("/v1/answers", json=payload, headers=self.headers).status_code, 200)
         (hit, _), (fallback, _) = self.rows

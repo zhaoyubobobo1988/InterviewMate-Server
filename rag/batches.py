@@ -7,6 +7,8 @@ transaction.  It has no Django or Celery imports.
 
 from __future__ import annotations
 
+MAX_BATCHES = 400
+
 
 async def refresh_batch(conn, batch_id):
     """Recompute one batch after taking its parent row lock.
@@ -39,13 +41,14 @@ async def refresh_batch(conn, batch_id):
                    WHEN c.unfinished > 0 AND c.processing > 0 THEN 'processing'
                    WHEN c.unfinished > 0 THEN 'queued'
                    WHEN c.failed > 0 AND c.success = 0 THEN 'failed'
+                   WHEN c.failed = 0 AND c.success = 0 AND c.cancelled > 0 THEN 'cancelled'
                    WHEN c.failed > 0 OR c.cancelled > 0 THEN 'partial'
                    ELSE 'completed'
                END,
                completed_at = CASE WHEN c.unfinished = 0 THEN coalesce(b.completed_at, now()) ELSE NULL END
           FROM counts c
          WHERE b.batch_id = %s
-           AND b.status IN ('queued','processing')
+           AND b.status IN ('queued','processing','partial','failed')
     """, (batch_id, batch_id))
 
 
@@ -58,7 +61,7 @@ async def mark_operation(conn, batch_id, operation_index, status, *, revision_id
                revision_id = coalesce(%s, revision_id),
                error_code = %s,
                started_at = CASE WHEN %s THEN coalesce(started_at, now()) ELSE started_at END,
-               finished_at = CASE WHEN %s THEN now() ELSE finished_at END
+               finished_at = CASE WHEN %s THEN now() ELSE NULL END
          WHERE batch_id = %s AND operation_index = %s
     """, (status, revision_id, error_code, started, finished, batch_id, operation_index))
     await refresh_batch(conn, batch_id)

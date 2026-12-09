@@ -12,14 +12,14 @@ def test_background_embedding_yields_during_realtime_readiness_query():
         checking, release, background_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
         class Store:
-            async def has_ready(self, user):
+            async def has_ready(self, user, *, source_revisions=()):
                 checking.set()
                 await release.wait()
                 return False
 
         queue = RagScheduler(capacity=1, pipelines=1, embedding=2, reranking=1)
         runtime = RagRuntime(Store(), None, queue, 0.6)
-        query = SimpleNamespace(request_id="test-readiness")
+        query = SimpleNamespace(request_id="test-readiness", knowledge_version=None)
 
         async def background():
             async with queue.embed(realtime=False):

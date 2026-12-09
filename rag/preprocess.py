@@ -32,6 +32,7 @@ def build(
     client=None,
     corrections=None,
     jobs=6,
+    on_chunking=None,
 ):
     source = Path(source)
     data = source.read_bytes()
@@ -87,6 +88,8 @@ def build(
         from .evidence_office import prepare_office
 
         prepare_office(e, data, kind, client)
+    if on_chunking is not None:
+        on_chunking()
     chunks = make_chunks(e.blocks, target, limit, overlap=overlap, audit=e.audit)
     e.save()
     jsonl(e.folder / "chunks.jsonl", chunks)
@@ -108,6 +111,7 @@ def main():
     p.add_argument("--revision-id")
     p.add_argument("--corrections")
     p.add_argument("--vision", action="store_true")
+    p.add_argument("--report-chunking", action="store_true")
     args = p.parse_args()
     config = VisionConfig.from_env()
     config.prompt_version = CONTEXT_PROMPT_VERSION
@@ -128,6 +132,7 @@ def main():
             filename=args.filename,
             client=v if args.vision else None,
             corrections=load_corrections(args.corrections),
+            on_chunking=(args.input.parent / ".chunking").touch if args.report_chunking else None,
         )
     if any(
         x["reason"]

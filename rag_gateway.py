@@ -25,11 +25,11 @@ class RagGateway:
     def headers(self, user):
         return {"Authorization": f"Bearer {self.token}", "X-InterviewMate-User": user}
 
-    async def retrieve(self, user, question, request_id):
+    async def retrieve(self, user, question, request_id, knowledge_version=None):
         try:
             response = await self.client.post(
                 "/internal/retrieve", headers=self.headers(user),
-                json={"question": question, "request_id": request_id},
+                json={"question": question, "request_id": request_id, "knowledge_version": knowledge_version},
             )
             if response.status_code == 503:
                 detail = response.json().get("detail")

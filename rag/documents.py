@@ -188,6 +188,7 @@ def extract_revision(data, job, directory):
         command.extend(["--corrections",os.environ["RAG_PDF_CORRECTIONS"]])
     env = _subprocess_env()
     if job.get("local_upload"):
+        command.append("--report-chunking")
         # Scope image descriptions to this private revision, including temporary files.
         env["RAG_VISION_CACHE_DIR"] = str(directory / "vision-cache")
     try:

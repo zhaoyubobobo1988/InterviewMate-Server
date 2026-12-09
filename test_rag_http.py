@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 from uuid import uuid4
 
+import httpcore
 import httpx
 import uvicorn
 from fastapi import FastAPI, Request
@@ -114,7 +115,7 @@ def test_four_answer_processes_keep_plain_requests_moving_during_rag_wait(tmp_pa
                         replies = await asyncio.gather(*(client.get(url + "/answers/health", timeout=0.5)
                                                         for url in worker_urls))
                         return all(reply.status_code == 200 for reply in replies)
-                    except httpx.RequestError:
+                    except (httpx.RequestError, httpcore.ConnectTimeout):
                         return False
 
                 await until(ready)

@@ -3,6 +3,7 @@
 import hmac
 import logging
 import os
+from rag.access import unavailable_reason
 from contextlib import asynccontextmanager
 from pathlib import PurePosixPath
 from time import perf_counter
@@ -57,9 +58,9 @@ class RagRuntime:
         sources = []
         before = perf_counter()
         async with self.scheduler.checking_readiness():
-            ready = await self.store.has_ready(user)
+            blocked = await unavailable_reason(self.store, user, query.knowledge_version)
         timings["check_ready"] = (perf_counter() - before) * 1000
-        if ready:
+        if blocked is None:
             async with self.scheduler.retrieve() as wait:
                 timings["rag_queue"] = wait
                 async with self.scheduler.embed(realtime=True) as wait:
@@ -85,13 +86,16 @@ class RagRuntime:
                         before = perf_counter()
                         sources = await self.models.rerank(query.question, rows, self.min_score)
                         timings["reranker_request"] = (perf_counter() - before) * 1000
-                if sources and not await self.store.has_ready(user, source_revisions=[s.revision_id for s in sources]):
-                    sources, ready = [], False
+                if sources:
+                    blocked = await unavailable_reason(self.store, user, query.knowledge_version,
+                                                       source_revisions=[s.revision_id for s in sources])
+                    if blocked:
+                        sources = []
         timings["total"] = (perf_counter() - started) * 1000
         return {
             "request_id": query.request_id, "sources": sources, "timings_ms": timings,
             "mode": "hybrid" if self.hybrid else "vector",
-            "reason": "grounded" if sources else "no_evidence" if ready else "index_unavailable",
+            "reason": "grounded" if sources else (blocked or "no_evidence"),
         }
 
     async def embed_documents(self, texts):

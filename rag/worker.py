@@ -23,6 +23,22 @@ class ClaimLost(Exception):
     pass
 
 
+async def extract_with_progress(data, job, directory, store):
+    # The parser runs in a separate interpreter. Only it knows when make_chunks starts.
+    extraction = asyncio.create_task(asyncio.to_thread(extract_revision, data, job, directory))
+    marker = Path(directory) / ".chunking"
+    try:
+        while not extraction.done():
+            await asyncio.wait([extraction], timeout=0.25)
+            if marker.is_file():
+                if not await store.set_stage(job, "chunking"):
+                    raise ClaimLost
+                break
+    finally:
+        await asyncio.shield(extraction)
+    return extraction.result()
+
+
 async def index(job, store, objects, http):
     own_objects = None
 
@@ -51,7 +67,7 @@ async def index(job, store, objects, http):
                         data = await asyncio.to_thread(spool.read_bytes)
                     except FileNotFoundError:
                         data = await object_store().get(job["object_key"])
-                bundle, chunks = await asyncio.to_thread(extract_revision, data, job, directory)
+                bundle, chunks = await extract_with_progress(data, job, directory, store)
                 await asyncio.to_thread(validate_index_text, bundle)
                 if checkpoint is not None and not await store.save_parse_checkpoint(job, bundle, checkpoint):
                     raise ClaimLost
@@ -65,6 +81,8 @@ async def index(job, store, objects, http):
 
 async def embed_and_publish(job,store,http,bundle,chunks,objects):
     durable = job.get("local_upload")
+    if not await store.set_stage(job, "embedding"):
+        raise ClaimLost
     saved = await store.saved_embeddings(job) if durable else {}
     vectors = [None] * len(chunks)
     for offset in range(0, len(chunks), EMBED_BATCH):
@@ -94,6 +112,8 @@ async def embed_and_publish(job,store,http,bundle,chunks,objects):
             raise ClaimLost
         for i, _, vector in entries:
             vectors[i] = vector
+    if not await store.set_stage(job, "publishing"):
+        raise ClaimLost
     if not await store.publish(job, chunks, vectors, bundle=bundle, objects=objects):
         raise ClaimLost
     logger.info("Indexed revision %s with %d chunks", job["revision_id"], len(chunks))

@@ -186,11 +186,11 @@ async def answer_events(service, context, question, ticket, deadline, knowledge=
     yield {"type": "done"}
 
 
-async def rag_answer_events(service, context, question, gateway, request_id, capacity, trace_timings=False, archive=None):
+async def rag_answer_events(service, context, question, gateway, request_id, capacity, trace_timings=False, archive=None, knowledge_version=None):
     yield {"type": "queued", "question": question, "stage": "rag"}
     sources, reason, timings = [], "index_unavailable", {}
     if gateway is not None and context.user_id != "legacy":
-        retrieving = asyncio.create_task(gateway.retrieve(context.user_id, question, request_id))
+        retrieving = asyncio.create_task(gateway.retrieve(context.user_id, question, request_id, knowledge_version))
         try:
             expires = asyncio.get_running_loop().time() + float(os.environ.get("RAG_RETRIEVAL_TIMEOUT_SECONDS", "15"))
             while not retrieving.done():
@@ -212,7 +212,7 @@ async def rag_answer_events(service, context, question, gateway, request_id, cap
     if archive is not None:
         metrics = archive.event["metrics"]
         metrics.update(rag_hit=bool(sources), rag_fallback=not sources, rag_recall_count=len(sources))
-        if reason in {"grounded", "no_evidence", "index_unavailable", "rag_unavailable", "rag_queue_full", "rag_timeout"}:
+        if reason in {"grounded", "no_evidence", "knowledge_changed", "knowledge_not_ready", "index_unavailable", "rag_unavailable", "rag_queue_full", "rag_timeout"}:
             metrics["rag_reason"] = reason
         for source, key in (("total", "rag_retrieval_ms"), ("reranker_request", "rag_rerank_ms"),
                             ("rag_queue", "rag_queue_ms")):
@@ -353,7 +353,7 @@ async def answer_validation_error(request: Request, error: RequestValidationErro
         if "contextId" in error.body:
             retired = retired_answer_protocol()
             return JSONResponse({"detail": retired.detail}, status_code=retired.status_code)
-        if any(issue["loc"][1:3] == ("CampusAnswerRequest", "settings") for issue in error.errors()):
+        if any("settings" in issue["loc"] and "AnswerRequest" not in issue["loc"] for issue in error.errors()):
             return JSONResponse({"detail": {
                 "code": "invalid_answer_settings",
                 "message": "每道校园面试题都须提交 settings，包含 systemPrompt 和 styleName 两个字符串。",
@@ -417,13 +417,13 @@ async def forward_documents(gateway, user_id, method, **kwargs):
 
 
 @app.get("/v1/knowledge/documents")
-async def list_knowledge_documents(user_id: Annotated[str, Depends(authenticate)]):
+async def list_knowledge_documents(user_id: Annotated[str, Depends(authenticate_direct)]):
     return await forward_documents(require_rag_gateway(user_id), user_id, "GET")
 
 
 @app.post("/v1/knowledge/documents")
 async def upload_knowledge_document(
-    user_id: Annotated[str, Depends(authenticate)],
+    user_id: Annotated[str, Depends(authenticate_direct)],
     file: Annotated[UploadFile, File()],
     kind: Annotated[DocumentKind, Form()] = "reference",
     document_id: Annotated[UUID | None, Form()] = None,
@@ -478,7 +478,8 @@ async def answers(
             archive.event["style"] = context.style_name
         if server_knowledge:
             events = rag_answer_events(service, context, payload.question, app.state.rag,
-                                       ids["answer_request_id"], capacity, payload.trace_timings, archive)
+                                       ids["answer_request_id"], capacity, payload.trace_timings, archive,
+                                       knowledge_version=payload.knowledge_version if isinstance(payload, CampusAnswerRequest) else None)
         else:
             events = answer_events(service, context, payload.question, ticket, deadline,
                                    trace_timings=payload.trace_timings, archive=archive)

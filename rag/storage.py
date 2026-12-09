@@ -20,7 +20,7 @@ from psycopg_pool import AsyncConnectionPool
 from . import lexical
 from .evidence import read_lines
 from .scheduler import QueueFull
-from .batches import mark_operation
+from .batches import MAX_BATCHES, mark_operation
 from .source_assets import asset_prefix, cache_bundle, finish_io, read_manifest
 
 _query_timings = ContextVar("rag_query_timings", default=None)
@@ -57,8 +57,9 @@ CONTENT_TYPES = {
 }
 
 DOCUMENT_FIELDS = """d.document_id, d.active_revision_id, r.revision_id, r.filename,
-       r.kind, r.index_status, r.chunk_count, r.error_code, r.embedding_model_version,
-       r.size_bytes, r.attempt"""
+       r.kind, r.index_status, r.stage, r.retry_count, r.chunk_count, r.error_code,
+       r.embedding_model_version, r.size_bytes, r.attempt, r.batch_id, r.batch_operation_index,
+       r.object_key"""
 DOCUMENT_FROM = """
 FROM interviewmate_rag.knowledge_documents d
 JOIN interviewmate_rag.knowledge_revisions r
@@ -132,15 +133,65 @@ class KnowledgeStore:
         return row["ready"]
 
     async def library(self, user_id):
+        """Return the fail-closed library view used by Business and Retrieval.
+
+        Readiness is intentionally not "any old revision is ready": a pending or
+        unresolved failed latest revision blocks the whole library until it is
+        retried or cancelled.  knowledge_version is monotonic per user.
+        """
         async with self.pool.connection() as conn:
-            docs = await (await conn.execute(f"""
-                SELECT {DOCUMENT_FIELDS}, bool_and(({READY_REVISION}) IS TRUE) OVER () AS library_ready
-                {ACTIVE_FROM} ORDER BY d.created_at DESC, d.document_id
-            """, (self.model_version, user_id))).fetchall()
-        ready = docs[0]["library_ready"] if docs else False
-        for doc in docs:
-            del doc["library_ready"]
-        return {"ready": ready, "documents": docs}
+            # Documents and the released version must be from one snapshot; a
+            # READ COMMITTED pair could otherwise combine an old ready library
+            # with a newly committed version and falsely pass activation.
+            async with conn.transaction():
+                await conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                docs = await (await conn.execute(f"""
+                    SELECT {DOCUMENT_FIELDS},
+                           a.index_status AS active_status, a.filename AS active_filename,
+                           a.embedding_model_version AS active_model
+                    {ACTIVE_FROM} ORDER BY d.created_at DESC, d.document_id
+                """, (user_id,))).fetchall()
+                version_row = await (await conn.execute("""
+                    SELECT version FROM interviewmate_rag.knowledge_versions WHERE user_id=%s
+                """, (user_id,))).fetchone()
+        documents = []
+        for row in docs:
+            active_ready = (row["active_revision_id"] is not None
+                            and row["active_status"] == "ready"
+                            and row["active_model"] == self.model_version)
+            documents.append({
+                "document_id": str(row["document_id"]),
+                "filename": row["filename"],
+                "active_filename": row["active_filename"],
+                "size_bytes": row["size_bytes"] or 0,
+                "active_revision_id": str(row["active_revision_id"]) if row["active_revision_id"] else None,
+                "latest_revision_id": str(row["revision_id"]),
+                "index_status": row["index_status"],
+                "stage": row["stage"],
+                "error_code": row["error_code"],
+                "retry_count": row["retry_count"],
+                "_active_ready": active_ready,
+            })
+        blocked = None
+        if not documents:
+            blocked = "no_documents"
+        elif any(d["index_status"] == "failed" for d in documents):
+            blocked = "failed"
+        elif any(d["index_status"] in ("queued", "processing") for d in documents):
+            blocked = "indexing"
+        elif not any(d["_active_ready"] for d in documents):
+            blocked = "no_published_documents"
+        ready = blocked is None and any(d["_active_ready"] for d in documents)
+        used_bytes = sum(d["size_bytes"] for d in documents)  # Same reservation basis as batch admission.
+        for d in documents:
+            d.pop("_active_ready", None)
+        return {
+            "ready": ready,
+            "documents": documents,
+            "knowledge_version": str((version_row or {}).get("version", 0)),
+            "blocked_reason": blocked,
+            "used_bytes": used_bytes,
+        }
 
     async def nearest(self, user_id, embedding):
         from .models import TOP_CANDIDATES
@@ -247,7 +298,8 @@ class KnowledgeStore:
         if row["pending"] >= self.document_capacity:
             raise QueueFull
 
-    async def register(self, user_id, filename, kind, file_type, object_key, document_id, revision_id, replace,
+    async def register(self, user_id, filename, kind="reference", file_type=None, object_key=None,
+                       document_id=None, revision_id=None, replace=False,
                        *, local_upload=False, user_limit=None, connection=None,
                        size_bytes=None, capacity_bytes=None, match_filename=False,
                        batch_id=None, batch_operation_index=None):
@@ -297,29 +349,112 @@ class KnowledgeStore:
             await conn.execute("""
                 INSERT INTO interviewmate_rag.knowledge_revisions
                     (user_id, document_id, revision_id, filename, object_key, kind, file_type,
-                     index_status, local_upload, size_bytes, batch_id, batch_operation_index)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, 'queued', %s, %s, %s, %s)
+                     index_status, stage, local_upload, size_bytes, batch_id, batch_operation_index)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, 'queued', 'queued', %s, %s, %s, %s)
             """, (user_id, document_id, revision_id, filename, object_key, kind, file_type,
                   local_upload, size_bytes, batch_id, batch_operation_index))
             return await (await conn.execute(DOCUMENT_LIST + " AND d.document_id = %s",
                                              (user_id, document_id))).fetchone()
 
     async def retry_document(self, user_id, document_id, revision_id=None):
+        """Reuse the failed revision, checkpoint and original Celery task identity."""
+        max_retries = int(os.environ.get("RAG_MAX_MANUAL_RETRIES", "2"))
+        async with self.pool.connection() as conn:
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtext('interviewmate_rag_batch_admission'))")
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtext('interviewmate_rag_ingest_admission'))")
+            query = DOCUMENT_LIST + " AND d.document_id = %s"
+            row = await (await conn.execute(query + " FOR UPDATE OF d,r", (user_id, document_id))).fetchone()
+            if row is None:
+                raise DocumentMissing
+            if (row["index_status"] != "failed"
+                    or (revision_id and row["revision_id"] != revision_id)):
+                raise DocumentConflict
+            if int(row["retry_count"] or 0) >= max_retries:
+                raise DocumentConflict
+            if row.get("batch_id") is not None:
+                other = await (await conn.execute("""
+                    SELECT count(*) AS total, bool_or(user_id=%s) AS same_user
+                      FROM interviewmate_rag.knowledge_batches
+                     WHERE batch_id<>%s AND status IN ('queued','processing')
+                """, (user_id, row["batch_id"]))).fetchone()
+                if other["same_user"] or other["total"] >= MAX_BATCHES:
+                    raise QueueFull
+            await self.check_queue_capacity(conn)
+            await conn.execute("""
+                UPDATE interviewmate_rag.knowledge_revisions
+                   SET index_status='queued', stage='queued', attempt=0, retry_count=retry_count+1,
+                       available_at=now(), error_code=NULL, broker_sent_at=NULL,
+                       claim_token=NULL, lease_until=NULL
+                 WHERE (user_id,document_id,revision_id)=(%s,%s,%s)
+            """, (user_id, document_id, row["revision_id"]))
+            if row.get("batch_id") is not None:
+                await conn.execute("""
+                    UPDATE interviewmate_rag.knowledge_batches
+                       SET status='queued', completed_at=NULL
+                     WHERE batch_id=%s AND status IN ('failed','partial','cancelled')
+                """, (row["batch_id"],))
+                await mark_operation(conn, row["batch_id"], row["batch_operation_index"], "queued",
+                                     revision_id=row["revision_id"])
+            return await (await conn.execute(query, (user_id, document_id))).fetchone()
+
+    async def cancel_document(self, user_id, document_id, revision_id=None):
+        """Withdraw a failed latest revision and restore the previous active version."""
         async with self.pool.connection() as conn:
             await conn.execute("SELECT pg_advisory_xact_lock(hashtext('interviewmate_rag_ingest_admission'))")
             query = DOCUMENT_LIST + " AND d.document_id = %s"
             row = await (await conn.execute(query + " FOR UPDATE OF d,r", (user_id, document_id))).fetchone()
             if row is None:
                 raise DocumentMissing
-            if row["index_status"] != "failed" or (revision_id and row["revision_id"] != revision_id):
+            if (row["index_status"] != "failed"
+                    or (revision_id and row["revision_id"] != revision_id)):
                 raise DocumentConflict
-            await self.check_queue_capacity(conn)
-            await conn.execute("""
-                UPDATE interviewmate_rag.knowledge_revisions SET index_status='queued', attempt=0,
-                    available_at=now(), error_code=NULL, broker_sent_at=NULL, claim_token=NULL, lease_until=NULL
-                WHERE (user_id,document_id,revision_id)=(%s,%s,%s)
-            """, (user_id, document_id, row["revision_id"]))
-            return await (await conn.execute(query, (user_id, document_id))).fetchone()
+            failed = row["revision_id"]
+            active = row["active_revision_id"]
+            if active is not None and active != failed:
+                await conn.execute("""
+                    UPDATE interviewmate_rag.knowledge_documents SET latest_revision_id=%s
+                     WHERE (user_id,document_id)=(%s,%s)
+                """, (active, user_id, document_id))
+                await conn.execute("""
+                    DELETE FROM interviewmate_rag.knowledge_revisions
+                     WHERE (user_id,document_id,revision_id)=(%s,%s,%s)
+                """, (user_id, document_id, failed))
+                await self.queue_revision_removal(conn, {**row, "user_id": user_id})
+            else:
+                # Includes superseded failed attempts and their source-asset prefixes.
+                await self.delete_document(user_id, document_id, connection=conn)
+            if row.get("batch_id") is not None:
+                await mark_operation(conn, row["batch_id"], row["batch_operation_index"], "cancelled",
+                                     finished=True)
+            return {"document_id": str(document_id), "restored_revision_id": str(active) if active else None}
+
+    async def bump_version(self, conn, user_id):
+        row = await (await conn.execute("""
+            INSERT INTO interviewmate_rag.knowledge_versions (user_id,version,updated_at)
+            VALUES (%s,1,now())
+            ON CONFLICT (user_id) DO UPDATE SET version=knowledge_versions.version+1, updated_at=now()
+            RETURNING version
+        """, (user_id,))).fetchone()
+        return int(row["version"])
+
+    async def active_object(self, user_id, document_id):
+        async with self.pool.connection() as conn:
+            return await (await conn.execute("""
+                SELECT a.object_key,a.filename AS active_filename,a.file_type AS active_file_type
+                FROM interviewmate_rag.knowledge_documents d
+                JOIN interviewmate_rag.knowledge_revisions a
+                  ON (a.user_id,a.document_id,a.revision_id)=(d.user_id,d.document_id,d.active_revision_id)
+                WHERE d.user_id=%s AND d.document_id=%s AND a.index_status='ready'
+            """, (user_id, document_id))).fetchone()
+
+    async def set_stage(self, job, stage):
+        async with self.pool.connection() as conn:
+            result = await conn.execute("""
+                UPDATE interviewmate_rag.knowledge_revisions SET stage=%s
+                 WHERE (user_id,document_id,revision_id,claim_token)=(%s,%s,%s,%s)
+                   AND index_status='processing'
+            """, (stage, *self.claimed_key(job)))
+            return result.rowcount == 1
 
     async def delete_document(self, user_id, document_id, *, connection=None):
         key = (user_id, document_id)
@@ -387,7 +522,7 @@ class KnowledgeStore:
                     LIMIT 1 {lock}
                 )
                 UPDATE interviewmate_rag.knowledge_revisions r
-                SET index_status = 'processing', attempt = r.attempt + 1, claim_token = %s,
+                SET index_status = 'processing', stage = 'parsing', attempt = r.attempt + 1, claim_token = %s,
                     lease_until = now() + make_interval(secs => %s), error_code = NULL
                 FROM job
                 WHERE (r.user_id, r.document_id, r.revision_id) = (job.user_id, job.document_id, job.revision_id)
@@ -509,7 +644,7 @@ class KnowledgeStore:
                 """, self._chunk_rows(key, chunks, embeddings))
             await conn.execute("""
                 UPDATE interviewmate_rag.knowledge_revisions
-                SET index_status = 'ready', embedding_model_version = %s, chunk_count = %s,
+                SET index_status = 'ready', stage = 'ready', embedding_model_version = %s, chunk_count = %s,
                     claim_token = NULL, lease_until = NULL
                 WHERE (user_id, document_id, revision_id, claim_token) = (%s, %s, %s, %s)
             """, (self.model_version, len(chunks), *key))
@@ -535,11 +670,13 @@ class KnowledgeStore:
         async with self.pool.connection() as conn:
             updated = await conn.execute("""
                 UPDATE interviewmate_rag.knowledge_revisions
-                SET index_status = %s, error_code = %s, available_at = now() + make_interval(secs => %s),
+                SET index_status = %s, stage = %s, error_code = %s,
+                    available_at = now() + make_interval(secs => %s),
                     claim_token = NULL, lease_until = NULL, broker_sent_at = NULL
                 WHERE (user_id, document_id, revision_id, claim_token) = (%s, %s, %s, %s)
                   AND index_status = 'processing'
-            """, ("queued" if can_retry else "failed", code, 5 * job["attempt"], *self.claimed_key(job)))
+            """, ("queued" if can_retry else "failed",
+                  "queued" if can_retry else "failed", code, 5 * job["attempt"], *self.claimed_key(job)))
             if updated.rowcount and job.get("local_upload"):
                 await conn.execute("""
                     INSERT INTO interviewmate_rag.processing_errors

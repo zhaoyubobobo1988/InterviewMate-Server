@@ -1,24 +1,32 @@
-"""Login-scoped document management and delivery of committed indexing jobs."""
+"""Login-scoped knowledge library: draft staging, batch writes, active download."""
 
 import asyncio
 import logging
 import os
-from pathlib import Path, PurePosixPath
-from uuid import UUID, uuid4
+from contextlib import asynccontextmanager
+from pathlib import Path
+from urllib.parse import quote
+from uuid import UUID, uuid5
 
 from botocore.exceptions import BotoCoreError, ClientError
 from django.http import HttpResponse, JsonResponse
+from pydantic import BaseModel, ConfigDict
 
+from rag.scheduler import QueueFull
 from rag.source_assets import asset_prefix, remove_directory
-from rag.storage import (CONTENT_TYPES, MAX_FILE_BYTES, DocumentConflict, DocumentMissing, DocumentNameConflict,
-                         DocumentQuotaExceeded, DocumentStorageExceeded, KnowledgeStore, ObjectStore)
+from rag.storage import MAX_FILE_BYTES, DocumentConflict, DocumentMissing, KnowledgeStore, ObjectStore
 from .archive_cleanup import delete_audio_object
-from .store import AccountError
-from .knowledge_batches import (BatchRequest, discard_stage, get_batch, list_batches,
-                                stage_file, submit_batch)
+from .knowledge_batches import (BatchRequest, discard_draft, discard_stage, get_batch,
+                                get_batch_by_key, limits, list_batches, stage_file, submit_batch)
+from .store import AccountError, session_for
 from .views import api, payload, token
 
 logger = logging.getLogger(__name__)
+
+
+class RevisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    revision_id: UUID
 
 
 class CampusKnowledge:
@@ -31,62 +39,6 @@ class CampusKnowledge:
         self.capacity_bytes = int(os.getenv("RAG_MAX_TOTAL_BYTES_PER_USER", self.user_limit * MAX_FILE_BYTES))
         if min(self.user_limit, self.capacity_bytes) < 1:
             raise ValueError("Knowledge library limits must be positive")
-
-    async def upload(self, user, upload, kind, target):
-        filename = PurePosixPath(upload.name.replace("\\", "/")).name
-        file_type = Path(filename).suffix[1:].lower()
-        if file_type not in CONTENT_TYPES or len(filename) > 255 or "\x00" in filename:
-            raise AccountError("invalid_document_type", 400)
-        if not 0 < upload.size <= MAX_FILE_BYTES:
-            raise AccountError("invalid_document_size", 413)
-        if kind not in {"reference", "experience"}:
-            raise AccountError("invalid_document_kind", 422)
-        try:
-            document_id = UUID(target) if target else uuid4()
-        except ValueError as error:
-            raise AccountError("invalid_document_id", 422) from error
-        revision = uuid4()
-        path = self.directory / str(revision)
-        object_key = f"interviewmate-rag/{user}/uploads/{revision}.{file_type}"
-
-        def spool():
-            with path.open("xb") as dest:
-                for chunk in upload.chunks():
-                    dest.write(chunk)
-
-        async def store_original():
-            await asyncio.to_thread(spool)
-            with path.open("rb") as content:
-                await self.objects.put(object_key, content, CONTENT_TYPES[file_type])
-
-        async with self.store.pool.connection() as db:
-            if target:
-                await self.store.check_admission(db, user, document_id, True, self.user_limit)
-            # Keep a durable cleanup intent if the uploader exits before PG publishes the revision.
-            await db.execute("""
-                INSERT INTO interviewmate_rag.file_cleanup (revision_id, object_key, delete_object, available_at)
-                VALUES (%s, %s, true, now() + interval '1 minute')
-            """, (revision, object_key))
-            await db.commit()
-            async with db.transaction():
-                receipt = await (await db.execute("""
-                    SELECT 1 FROM interviewmate_rag.file_cleanup WHERE revision_id = %s FOR UPDATE
-                """, (revision,))).fetchone()
-                if receipt is None:
-                    raise AccountError("upload_expired", 503)
-                # A disconnect must not release the cleanup lock while the S3 thread is still writing.
-                writer = asyncio.create_task(store_original())
-                try:
-                    await asyncio.shield(writer)
-                except asyncio.CancelledError:
-                    await writer
-                    raise
-                row = await self.store.register(user, filename, kind, file_type, object_key, document_id,
-                                                revision, bool(target), local_upload=True, user_limit=self.user_limit,
-                                                connection=db, size_bytes=upload.size, capacity_bytes=self.capacity_bytes,
-                                                match_filename=True)
-                await db.execute("DELETE FROM interviewmate_rag.file_cleanup WHERE revision_id = %s", (revision,))
-        return row
 
     async def clean_one(self):
         async with self.store.pool.connection() as db:
@@ -108,8 +60,6 @@ class CampusKnowledge:
                         WHERE revision_id=%s AND object_key=%s
                         FOR SHARE SKIP LOCKED
                     """, (revision, row["object_key"]))).fetchone()
-                    # Publication takes the revision lock before inserting its cleanup receipt.
-                    # Never consume a previous failed attempt's receipt while publication owns that lock.
                     if state is None and await (await db.execute("""
                         SELECT 1 FROM interviewmate_rag.knowledge_revisions WHERE revision_id=%s AND object_key=%s
                     """, (revision, row["object_key"]))).fetchone():
@@ -148,6 +98,7 @@ class CampusKnowledge:
                 if item["Key"] not in retained:
                     delete_audio_object(client, bucket, item["Key"])
 
+
 async def authorized(request, accounts):
     user = str(await accounts.authorize_login(token(request)))
     knowledge = request.scope["app"].state.knowledge
@@ -156,56 +107,191 @@ async def authorized(request, accounts):
     return user, knowledge
 
 
-@api("GET", "POST")
+@asynccontextmanager
+async def user_write_lock(request, accounts, *, allow_during_interview=False):
+    """Serialize active knowledge writes with login/interview on the same users row.
+
+    The caller's business transaction owns the row lock until the knowledge
+    database transaction has committed.  Reads and the exit-only draft discard
+    are allowed during an interview; every other write is fail-closed.
+    """
+    async with accounts.pool.connection() as db:
+        login = await session_for(db, token(request), lock_user=True)
+        if not allow_during_interview:
+            running = await (await db.execute("""
+                SELECT 1 FROM interviewmate.interview_sessions
+                WHERE user_id=%s AND ended_at IS NULL LIMIT 1
+            """, (login["user_id"],))).fetchone()
+            if running is not None:
+                raise AccountError("interview_in_progress", 409,
+                                   "面试进行中不能修改知识库；请结束后再提交")
+        try:
+            yield login
+            await db.commit()
+        except BaseException:
+            await db.rollback()
+            raise
+
+
+def _draft_scope(login, draft_id):
+    """The same client UUID on another login cannot target this session's files."""
+    return uuid5(login["login_session_id"], str(draft_id))
+
+
+async def interview_active(accounts, user):
+    async with accounts.pool.connection() as db:
+        row = await (await db.execute("""
+            SELECT 1 FROM interviewmate.interview_sessions
+            WHERE user_id=%s AND ended_at IS NULL LIMIT 1
+        """, (user,))).fetchone()
+    return row is not None
+
+
+def _library_response(view, batch_view, active, knowledge):
+    return {
+        "documents": view["documents"],
+        "ready": view["ready"],
+        "knowledge_version": view["knowledge_version"],
+        "blocked_reason": view["blocked_reason"],
+        "interview_active": active,
+        "used_bytes": view["used_bytes"],
+        "remaining_today": batch_view["remaining_today"],
+        "limits": limits(knowledge),
+    }
+
+
+@api("GET")
 async def documents(request, accounts):
     user, knowledge = await authorized(request, accounts)
-    if request.method == "GET":
-        return JsonResponse(await knowledge.store.library(user))
-    raise AccountError(
-        "batch_required", 409,
-        "逐文件写入/重试/删除已关闭；请先 POST /v1/knowledge/staged-files，再 POST /v1/knowledge/batches",
-        {"batch_endpoint": "/v1/knowledge/batches", "staged_endpoint": "/v1/knowledge/staged-files"},
-    )
+    view = await knowledge.store.library(user)
+    batch_view = await list_batches(knowledge, user)
+    active = await interview_active(accounts, user)
+    return JsonResponse(_library_response(view, batch_view, active, knowledge))
+
+
+@api("POST")
+async def activate(request, accounts):
+    user, knowledge = await authorized(request, accounts)
+    view = await knowledge.store.library(user)
+    if not view["ready"]:
+        raise AccountError("knowledge_not_ready", 409, "知识库尚未就绪",
+                           {"blocked_reason": view["blocked_reason"],
+                            "knowledge_version": view["knowledge_version"]})
+    return JsonResponse({"knowledge_version": view["knowledge_version"], "ready": True})
+
+
+@api("GET")
+async def download(request, accounts, document_id):
+    user, knowledge = await authorized(request, accounts)
+    row = await knowledge.store.active_object(user, document_id)
+    if row is None:
+        raise AccountError("document_not_found", 404, "文档不存在或没有可用版本")
+    try:
+        content = await knowledge.objects.get(row["object_key"])
+    except (ClientError, BotoCoreError) as error:
+        raise AccountError("original_unavailable", 503, "原件暂时无法下载，请稍后重试") from error
+    active_filename = row["active_filename"]
+    response = HttpResponse(content, content_type=_content_type(row["active_file_type"]))
+    response["Content-Disposition"] = "attachment; filename*=UTF-8''" + quote(active_filename, safe="")
+    response["Content-Length"] = str(len(content))
+    response["Cache-Control"] = "private, no-store"
+    response["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+def _content_type(file_type):
+    return {"pdf": "application/pdf",
+            "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "md": "text/markdown"}.get(file_type, "application/octet-stream")
 
 
 @api("POST")
 async def retry(request, accounts, document_id):
-    await authorized(request, accounts)
-    raise AccountError(
-        "batch_required", 409,
-        "重试不能绕过批次准入；请用 replace 操作提交新批次",
-        {"batch_endpoint": "/v1/knowledge/batches"},
-    )
+    details = payload(request, RevisionRequest)
+    async with user_write_lock(request, accounts) as login:
+        user = str(login["user_id"])
+        knowledge = request.scope["app"].state.knowledge
+        if knowledge is None:
+            raise AccountError("rag_unavailable", 503)
+        try:
+            row = await knowledge.store.retry_document(user, document_id, details.revision_id)
+        except DocumentMissing as error:
+            raise AccountError("document_not_found", 404) from error
+        except QueueFull as error:
+            raise AccountError("rag_document_queue_full", 429, "有其他批次在处理或任务名额不足，请稍后再试") from error
+        except DocumentConflict as error:
+            raise AccountError("revision_not_retryable", 409,
+                               "只有失败且未撤回、且未超过重试次数的当前版本可以重试") from error
+    return JsonResponse({"document_id": str(document_id), "revision_id": str(row["revision_id"]),
+                         "stage": row["stage"], "retry_count": row["retry_count"]}, status=202)
 
 
-@api("DELETE")
-async def delete(request, accounts, document_id):
-    await authorized(request, accounts)
-    raise AccountError(
-        "batch_required", 409,
-        "删除不能绕过批次准入；请用 delete 操作提交新批次",
-        {"batch_endpoint": "/v1/knowledge/batches"},
-    )
+@api("POST")
+async def cancel(request, accounts, document_id):
+    details = payload(request, RevisionRequest)
+    async with user_write_lock(request, accounts) as login:
+        user = str(login["user_id"])
+        knowledge = request.scope["app"].state.knowledge
+        if knowledge is None:
+            raise AccountError("rag_unavailable", 503)
+        try:
+            result = await knowledge.store.cancel_document(user, document_id, details.revision_id)
+        except DocumentMissing as error:
+            raise AccountError("document_not_found", 404) from error
+        except DocumentConflict as error:
+            raise AccountError("revision_not_cancellable", 409,
+                               "只有失败且未撤回的当前版本可以撤销") from error
+    return JsonResponse(result)
 
 
 @api("POST")
 async def staged(request, accounts):
-    user, knowledge = await authorized(request, accounts)
     if request.content_type != "multipart/form-data":
         raise AccountError("multipart_required", 415)
-    upload, kind = await asyncio.to_thread(
-        lambda: (request.FILES.get("file"), request.POST.get("kind", "reference"))
-    )
-    if upload is None:
-        raise AccountError("file_required", 422)
-    return JsonResponse(await stage_file(knowledge, user, upload, kind), status=201)
+    async with user_write_lock(request, accounts) as login:
+        user = str(login["user_id"])
+        knowledge = request.scope["app"].state.knowledge
+        if knowledge is None:
+            raise AccountError("rag_unavailable", 503)
+        raw = await asyncio.to_thread(lambda: (request.FILES.get("file"), request.POST.get("draft_id")))
+        upload, draft = raw
+        if upload is None:
+            raise AccountError("file_required", 422)
+        try:
+            draft_id = UUID(str(draft))
+        except (TypeError, ValueError) as error:
+            raise AccountError("invalid_draft_id", 422) from error
+        stage = await stage_file(knowledge, user, upload, _draft_scope(login, draft_id))
+        return JsonResponse({**stage, "draft_id": str(draft_id)}, status=201)
 
 
 @api("DELETE")
 async def discard(request, accounts, stage_id):
-    user, knowledge = await authorized(request, accounts)
-    await discard_stage(knowledge, user, stage_id)
+    raw = request.GET.get("draft_id")
+    try:
+        draft_id = UUID(str(raw))
+    except (TypeError, ValueError) as error:
+        raise AccountError("invalid_draft_id", 422) from error
+    async with user_write_lock(request, accounts) as login:
+        user = str(login["user_id"])
+        knowledge = request.scope["app"].state.knowledge
+        if knowledge is None:
+            raise AccountError("rag_unavailable", 503)
+        await discard_stage(knowledge, user, stage_id, _draft_scope(login, draft_id))
     return HttpResponse(status=204)
+
+
+@api("POST")
+async def draft_discard(request, accounts, draft_id):
+    # Exit cleanup is deliberately limited to this user's unsubmitted draft and
+    # is the only write allowed while an interview is running.
+    async with user_write_lock(request, accounts, allow_during_interview=True) as login:
+        user = str(login["user_id"])
+        knowledge = request.scope["app"].state.knowledge
+        if knowledge is None:
+            raise AccountError("rag_unavailable", 503)
+        result = await discard_draft(knowledge, user, _draft_scope(login, draft_id))
+    return JsonResponse({**result, "draft_id": str(draft_id)})
 
 
 @api("GET", "POST")
@@ -214,8 +300,18 @@ async def batch_collection(request, accounts):
     if request.method == "GET":
         return JsonResponse(await list_batches(knowledge, user))
     details = payload(request, BatchRequest)
-    result = await submit_batch(knowledge, user, details)
+    async with user_write_lock(request, accounts) as login:
+        if str(login["user_id"]) != user:
+            raise AccountError("invalid_session", 401)
+        details.draft_id = _draft_scope(login, details.draft_id)
+        result = await submit_batch(knowledge, user, details)
     return JsonResponse(result, status=202)
+
+
+@api("GET")
+async def batch_by_key(request, accounts, idempotency_key):
+    user, knowledge = await authorized(request, accounts)
+    return JsonResponse(await get_batch_by_key(knowledge, user, idempotency_key))
 
 
 @api("GET")

@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Literal, Optional, Sequence
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from api_common import TraceId
 
@@ -166,7 +166,14 @@ class AnswerRequest(QuestionRequest):
 
 class CampusAnswerRequest(QuestionRequest):
     settings: AnswerSettings
-    knowledge_mode: Literal["local", "server"] = "local"
+    knowledge_mode: Literal["off", "server"] = "off"
+    knowledge_version: str | None = Field(default=None, min_length=1, max_length=128)
+
+    @model_validator(mode="after")
+    def validate_activation(self):
+        if (self.knowledge_mode == "server") != (self.knowledge_version is not None):
+            raise ValueError("开启个人知识库须携带本次启用时的知识库版本")
+        return self
 
 
 # --------------------------------------------------------------------------- #
@@ -329,7 +336,7 @@ def build_messages(context: AnswerContext, question: str, knowledge: dict[str, A
         status = "off"
     elif sources:
         status = "candidates"
-    elif knowledge.get("reason") in {"index_unavailable", "rag_unavailable", "rag_timeout", "rag_queue_full"}:
+    elif knowledge.get("reason") in {"index_unavailable", "knowledge_changed", "knowledge_not_ready", "rag_unavailable", "rag_timeout", "rag_queue_full"}:
         status = "unavailable"
     else:
         status = "empty"

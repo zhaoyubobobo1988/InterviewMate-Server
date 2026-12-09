@@ -3,6 +3,7 @@
 import hmac
 import logging
 import os
+from rag.access import unavailable_reason
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import PurePosixPath
 from time import perf_counter
@@ -78,10 +79,10 @@ class RagRuntime:
         before = perf_counter()
         async with self.scheduler.checking_readiness():
             with record_stage_failure("readiness", "database"):
-                ready = await self.store.has_ready(user)
+                blocked = await unavailable_reason(self.store, user, query.knowledge_version)
         timings["check_ready"] = (perf_counter() - before) * 1000
         detail = "index_not_ready"
-        if ready:
+        if blocked is None:
             detail = "no_candidates"
             async with self.scheduler.retrieve() as wait:
                 timings["rag_queue"] = wait
@@ -117,15 +118,16 @@ class RagRuntime:
                 if sources:
                     before = perf_counter()
                     with record_stage_failure("version_check", "database"):
-                        current = await self.store.has_ready(user, source_revisions=[s.revision_id for s in sources])
+                        blocked = await unavailable_reason(self.store, user, query.knowledge_version,
+                                                           source_revisions=[s.revision_id for s in sources])
                     timings["source_version_check"] = (perf_counter() - before) * 1000
-                    if current:
+                    if not blocked:
                         detail = "grounded"
                     else:
                         detail = "revision_changed"
-                        sources, ready = [], False
+                        sources = []
         timings["total"] = (perf_counter() - started) * 1000
-        reason = "grounded" if sources else "no_evidence" if ready else "index_unavailable"
+        reason = "grounded" if sources else (blocked or "no_evidence")
         mode = "hybrid" if self.hybrid else "vector"
         inc("rag_requests_total", {"service": "retrieval", "reason": reason, "mode": mode,
                                    "hit": "1" if sources else "0"})

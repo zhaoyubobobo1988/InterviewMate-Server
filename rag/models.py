@@ -30,6 +30,7 @@ class RagQuery(BaseModel):
     model_config = ConfigDict(extra="forbid")
     question: str = Field(min_length=1, max_length=20000)
     request_id: TraceId
+    knowledge_version: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class DocumentBatch(BaseModel):

@@ -53,7 +53,9 @@ async def test_quota_is_atomic_and_deletion_cancels_claim(store):
     await store.delete_document(user, doc)
     assert not await store.renew(job) and not await store.claim((user, doc, rev))
     assert not await store.publish(job, [("title", "old")], [[0] * 2560])
-    assert await store.library(user) == {"ready": False, "documents": []}
+    view = await store.library(user)
+    assert view["ready"] is False and view["documents"] == []
+    assert view["blocked_reason"] == "no_documents" and view["knowledge_version"] == "0"
     async with store.pool.connection() as db:
         cleanup = await (await db.execute("SELECT delete_object FROM interviewmate_rag.file_cleanup WHERE revision_id=%s",
                                           (rev,))).fetchone()
@@ -116,48 +118,6 @@ async def test_active_versions_gate_the_whole_library_and_replacement_reuses_quo
     await store.delete_document(user, other)
     assert await store.has_ready(user)
     await store.delete_document(user, doc)
-
-
-async def test_cancelled_upload_waits_for_storage_before_cleanup(store, tmp_path, monkeypatch):
-    import django
-    from django.core.files.uploadedfile import SimpleUploadedFile
-
-    monkeypatch.setenv("DJANGO_SETTINGS_MODULE", "accounts.settings")
-    monkeypatch.setenv("IM_DJANGO_SECRET_KEY", "isolated-knowledge-test")
-    monkeypatch.setenv("RAG_UPLOAD_DIR", str(tmp_path))
-    monkeypatch.setenv("RAG_MAX_DOCUMENTS_PER_USER", "2")
-    monkeypatch.setenv("RAG_EMBEDDING_REVISION", "test")
-    django.setup()
-    from accounts import knowledge
-
-    started, finish = asyncio.Event(), asyncio.Event()
-
-    class SlowObjectStore:
-        async def put(self, key, data, content_type):
-            started.set()
-            await finish.wait()
-            assert data.read() == b"sample"
-
-    monkeypatch.setattr(knowledge, "ObjectStore", SlowObjectStore)
-    catalog = knowledge.CampusKnowledge(store.pool)
-    user = uuid4().hex
-    task = asyncio.create_task(catalog.upload(user, SimpleUploadedFile("example.md", b"sample"), "reference", None))
-    await asyncio.wait_for(started.wait(), timeout=5)
-    task.cancel()
-    finish.set()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    assert not await store.documents(user)
-    async with store.pool.connection() as db:
-        receipt = await (await db.execute("""
-            SELECT delete_object FROM interviewmate_rag.file_cleanup WHERE object_key LIKE %s
-        """, (f"interviewmate-rag/{user}/%",))).fetchone()
-        assert receipt["delete_object"]
-    # Reject foreign replacements before writing another local or MinIO object.
-    before = set(tmp_path.iterdir())
-    with pytest.raises(DocumentMissing):
-        await catalog.upload(user, SimpleUploadedFile("foreign.md", b"foreign"), "reference", str(uuid4()))
-    assert set(tmp_path.iterdir()) == before
 
 
 async def test_personal_replacement_quota_retry_and_evidence_lifetime(store):
@@ -261,3 +221,76 @@ async def test_expired_worker_claim_resumes_only_committed_batches(store):
     assert await store.publish(recovered, [("s", "new knowledge")], [vector])
     assert await store.has_ready(user, source_revisions=[rev])
     await store.delete_document(user, doc)
+
+async def test_failed_replacement_measured_quota_and_asset_cleanup(store):
+    from rag.source_assets import asset_prefix
+    user, doc, active, failed = uuid4().hex, uuid4(), uuid4(), uuid4()
+    await register(store, user, doc, active)
+    job = await store.claim((user, doc, active))
+    vector = [1] + [0] * 2559
+    assert await store.publish(job, [("first", "only old text")], [vector])
+    await register(store, user, doc, failed, replace=True)
+    assert (await store.library(user))["blocked_reason"] == "indexing"
+    job = await store.claim((user, doc, failed))
+    assert await store.set_stage(job, "chunking")
+    await store.fail(job, "empty_document", retry=False)
+    assert not await store.set_stage(job, "publishing")
+    assert (await store.library(user))["blocked_reason"] == "failed"
+    assert (await store.active_object(user, doc))["object_key"] == str(active)
+    assert await store.active_object(uuid4().hex, doc) is None
+    await store.cancel_document(user, doc, failed)
+    assert (await store.library(user))["ready"]
+    assert (await store.nearest(user, vector))[0]["revision_id"] == active
+    async with store.pool.connection() as db:
+        receipt = await (await db.execute("""
+            SELECT delete_object,asset_prefix FROM interviewmate_rag.file_cleanup WHERE revision_id=%s
+        """, (failed,))).fetchone()
+        assert receipt == {"delete_object": True, "asset_prefix": asset_prefix(job)}
+        assert await store.active_object(user, doc)
+    await store.delete_document(user, doc)
+
+
+async def test_concurrent_draft_discard_and_replay(store, tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from django.core.files.uploadedfile import SimpleUploadedFile
+    from accounts.knowledge import _draft_scope
+    from accounts.knowledge_batches import (BatchFailure, BatchRequest, discard_draft, expire_staged,
+                                            get_batch_by_key, list_batches, stage_file, submit_batch)
+    user, draft = uuid4().hex, uuid4()
+    scope = _draft_scope({"login_session_id": uuid4()}, draft)
+    other = _draft_scope({"login_session_id": uuid4()}, draft)
+    knowledge = SimpleNamespace(store=store, user_limit=20, capacity_bytes=1000000,
+                                directory=tmp_path, objects=SimpleNamespace(put=AsyncMock()))
+    async def stage(filename):
+        return await stage_file(knowledge, user, SimpleUploadedFile(filename, b"isolated body"), scope)
+    one = await stage("one.md")
+    assert (await discard_draft(knowledge, user, other))["discarded"] == 0
+    assert (await discard_draft(knowledge, uuid4().hex, scope))["discarded"] == 0
+    req = BatchRequest(draft_id=scope, idempotency_key=uuid4(), operations=[dict(op="add",stage_id=one["stage_id"])])
+    outcome, discarded = await asyncio.gather(submit_batch(knowledge, user, req), discard_draft(knowledge, user, scope),
+                                               return_exceptions=True)
+    if isinstance(outcome, BatchFailure):
+        assert outcome.code == "staged_file_not_found" and discarded["discarded"] == 1
+        assert (await list_batches(knowledge,user))["remaining_today"] == 3
+        assert not (await store.library(user))["documents"]
+    else:
+        assert discarded["discarded"] == 0
+        assert (await submit_batch(knowledge, user, req))["batch_id"] == outcome["batch_id"]
+        assert (await get_batch_by_key(knowledge, user, req.idempotency_key))["batch_id"] == outcome["batch_id"]
+        assert (await list_batches(knowledge,user))["remaining_today"] == 2
+        assert (await store.library(user))["knowledge_version"] == "1"
+        async with store.pool.connection() as db:
+            row = await (await db.execute("SELECT delete_object FROM interviewmate_rag.file_cleanup WHERE revision_id=%s",
+                                          (one["stage_id"],))).fetchone()
+            assert not row["delete_object"]
+        await store.delete_document(user, outcome["operations"][0]["document_id"])
+    expired = await stage("expired.md")
+    async with store.pool.connection() as db:
+        await db.execute("UPDATE interviewmate_rag.knowledge_staged_files SET expires_at=now()-interval '1 minute' WHERE stage_id=%s",
+                         (expired["stage_id"],))
+    assert await expire_staged(knowledge) >= 1
+    async with store.pool.connection() as db:
+        row = await (await db.execute("SELECT delete_object FROM interviewmate_rag.file_cleanup WHERE revision_id=%s",
+                                       (expired["stage_id"],))).fetchone()
+        assert row["delete_object"]

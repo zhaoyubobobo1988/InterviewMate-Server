@@ -80,7 +80,7 @@ async def capture(worker, wire, fixture, expected):
         assert request.url.path == "/internal/retrieve"
         assert request.headers["X-InterviewMate-User"] == "synthetic-user"
         body = json.loads(request.content)
-        assert set(body) == {"request_id", "question"} and body["question"] == wire["question"]
+        assert set(body) == {"request_id", "question", "knowledge_version"} and body["knowledge_version"] == wire["knowledge_version"] and body["question"] == wire["question"]
         queries.append(body)
         if fixture == "rag_timeout":
             await asyncio.Event().wait()  # the actual Answer deadline cancels this coroutine
