@@ -1,0 +1,27 @@
+FROM python:3.11-slim-bookworm AS base
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    HOME=/tmp PHASE4_METRICS_DIR=/tmp/metrics
+WORKDIR /app
+COPY requirements-accounts-db.txt ./
+RUN pip install --no-cache-dir -r requirements-accounts-db.txt 'celery[redis]==5.5.3' \
+    && install -d -m 0700 -o 1004 -g 1004 /data/archive
+
+FROM base AS test
+COPY requirements-accounts.txt ./
+RUN pip install --no-cache-dir -r requirements-accounts.txt fastapi==0.115.12 \
+    python-multipart==0.0.20 soundfile==0.13.1 httpx==0.28.1 numpy==2.2.6 \
+    'moto[s3]==5.2.6' pytest==9.2.0
+COPY accounts/ accounts/
+COPY rag/ rag/
+COPY deploy/phase4/apps/archive/ deploy/phase4/apps/archive/
+COPY deploy/phase4/telemetry/ deploy/phase4/telemetry/
+COPY app.py answers.py answer_worker.py api_common.py rag_gateway.py scheduler.py serve.py users.py hotwords.txt ./
+COPY verify_campus_archive.py test_campus_archive_flow.py test_archive_capture.py ./
+USER 1004:1004
+
+FROM base AS worker
+RUN groupadd --gid 1004 archive \
+    && useradd --uid 1004 --gid archive --no-create-home --home-dir /tmp --shell /usr/sbin/nologin archive
+COPY deploy/phase4/apps/archive/*.py deploy/phase4/telemetry/*.py ./
+USER 1004:1004
+CMD ["python", "-m", "celery", "-A", "archive_tasks:app", "worker", "-Q", "interviewmate.archive", "--concurrency=1", "--loglevel=INFO"]

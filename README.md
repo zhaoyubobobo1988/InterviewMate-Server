@@ -36,6 +36,8 @@ curl http://127.0.0.1:18085/health
 
 桌面端需要登录账号和可用时长。请先按[账号与管理后台](docs/accounts-v1.md)准备独立 PostgreSQL 数据库，配置 Django 密钥、允许的主机名，执行迁移并创建管理员。账号模式使用 `docker compose -f compose.yaml`。为客户端配置受信任的 HTTPS 入口，确保反向代理支持流式响应和 WebSocket。
 
+录音与回答归档默认关闭。需要采集时，请按[归档部署与验收](docs/accounts-v1.md#启用独立分析存储)配置私有存储、Redis 和数据库权限，并叠加 `compose.archive.yaml` 启动归档 Worker 与定时补偿。可先运行 `python tools/test_archive_compose.py` 在隔离的 Linux 容器中验收，无需 GPU。
+
 | 接口 | 用途 |
 | --- | --- |
 | `GET /health` | 检查语音服务是否就绪 |

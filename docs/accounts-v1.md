@@ -69,15 +69,68 @@ uv run --no-project --with-requirements requirements-accounts.txt python -c 'imp
 
 ## 启用独立分析存储
 
-在目标环境先以迁移账号依次执行前述两条迁移命令。业务 SQL `006` 至 `008` 落实账号、额度和分析表，Django `0002` 登记 Admin 模型。将首次创建管理员与迁移操作留给管理账号。日常运行使用非表所有者、无继承权限的登录角色。下例中的变量表示已在目标库创建的角色名。
+在目标环境先以迁移账号依次执行前述两条迁移命令。业务 SQL `006` 至 `008` 落实账号、额度和分析表，`017` 增加录音片段序号，Django `0002` 登记 Admin 模型。将首次创建管理员与迁移操作留给管理账号。日常运行使用非表所有者、无继承权限的登录角色。下例中的变量表示已在目标库创建的角色名。
 
 ```sh
 psql "$MIGRATION_DATABASE_URL" -v django_role="$DJANGO_ROLE" -v asr_role="$ASR_ROLE" \
   -v answer_role="$ANSWER_ROLE" -v archive_role="$ARCHIVE_ROLE" -f accounts/runtime_permissions.sql
 ```
 
-- Django 的 `IM_ACCOUNTS_DATABASE_URL` 指向业务角色。独立运行的 ASR 和 Answer 各自用只读鉴权角色设置同名变量，另用 `IM_ARCHIVE_DATABASE_URL` 写入分析表。使用 `serve.py` 集中启动时，通过 `IM_AI_AUTH_DATABASE_URL` 给推理子进程选择只读凭据。
-- 给录音预建私有桶。在需要存取音频的进程配置 `IM_ARCHIVE_S3_ENDPOINT`、`IM_ARCHIVE_S3_BUCKET`、`IM_ARCHIVE_S3_ACCESS_KEY` 和 `IM_ARCHIVE_S3_SECRET_KEY`。独立部署时给 ASR 授予写入权限，给 Django 授予读取和删除权限。开启桶版本控制时，清理角色还需要列举和删除对象版本的权限。
-- 暂停采集时，在推理进程移除 `IM_ARCHIVE_DATABASE_URL` 后重新加载配置即可。现有分析记录及待删除任务保留，Django 可继续处理清理。迁移及发布应保留数据库备份以便恢复。
+### 准备运行环境
 
-验收脚本使用 `IM_ACCOUNTS_TEST_DATABASE_URL` 指定的一次性数据库，新建测试账号和额度。对预建的独立 MinIO 桶，可运行 `python verify_campus_archive.py --users 8 --storage s3`，核对每场结算、每条归档和 WAV 的 SHA-256。默认使用确定性模型替身。要测真实推理，另传 `--asr-url`、`--answer-url`、`--worker-models real` 和 `--wav`，指向接入同一验收库的隔离服务及语音样本。输出分别标记模型类型、并发数、成功样本和耗时。
+单独使用 `compose.yaml` 时关闭采集。启用前先确认用户知情同意、音频保留期限、清理权限和备份策略。按 [环境变量示例](../.env.example) 在部署机本地填写 `.env`，限制读取权限。不要提交该文件、展开后的 Compose 配置、运行日志或录音。
+
+| 配置 | 用途 |
+| --- | --- |
+| `IM_ACCOUNTS_DATABASE_URL` | Django 业务角色。归档 Worker 用它核对场次、检查删除标记和登记清理任务。 |
+| `IM_AI_AUTH_DATABASE_URL` | 组合启动时供 ASR 和 Answer 使用的只读鉴权角色。 |
+| `IM_ARCHIVE_DATABASE_URL` | 仅归档 Worker 使用的分析表写入角色。 |
+| `RAG_BROKER_URL` | 预先配置 Redis，三个服务连接同一实例和逻辑库。不同暂存卷的部署不能共用同一条归档队列。 |
+| `IM_ARCHIVE_S3_ENDPOINT`、`IM_ARCHIVE_S3_BUCKET` | 预建私有音频桶，与知识库存储分开。 |
+| `IM_ARCHIVE_S3_ACCESS_KEY`、`IM_ARCHIVE_S3_SECRET_KEY` | Django 和 Worker 使用的读取、核验及清理凭据。需能列桶、查询和读取对象、删除对象。开启版本控制时还要允许列举和删除对象版本。 |
+| `IM_ARCHIVE_S3_WRITE_ACCESS_KEY`、`IM_ARCHIVE_S3_WRITE_SECRET_KEY` | 给 Worker 单独配置上传凭据。写入入口不同时另设 `IM_ARCHIVE_S3_WRITE_ENDPOINT`。 |
+| `IM_ARCHIVE_SPOOL_MIN_FREE_BYTES` | 按宿主机容量设置保留空间，单位为字节。示例为 8 GiB。默认暂存高低水位分别为 32 GiB 和 8 GiB，可按需调整。 |
+
+### 启动、检查与停用
+
+在同一台 Linux 主机的项目根目录执行。继续使用原 Compose 项目名，保证重启后仍挂载同一个卷。
+
+```sh
+docker compose -f compose.yaml -f compose.archive.yaml config --quiet
+docker compose -f compose.yaml -f compose.archive.yaml up -d --build
+docker compose -f compose.yaml -f compose.archive.yaml ps
+```
+
+ASR 和 Answer 把清单及 WAV 原子写入 `archive-spool` 卷，再向 `interviewmate.archive` 队列发送归档 ID。推理服务和 `archive-worker` 以 UID 1004 共享 `/data/archive`，文件系统需支持 POSIX 文件锁和原子重命名。Worker 核对场次、更新 PostgreSQL、上传并校验 WAV，成功后清理暂存文件。
+
+`archive-beat` 每 10 秒投递一次 `interviewmate.archive_scan`，由 Worker 扫描卷，补发漏掉的通知并按退避时间重试。每个卷只启动一个调度器。如果已有业务 Beat 向同一队列投递该任务，启动时只选择 `asr archive-worker` 两个服务。归档 Beat 不调度其他业务任务。
+
+用已授权的测试账号完成一场面试，在管理后台核对归档和音频。可用下列命令只查看待处理数、隔离数和剩余字节数。
+
+```sh
+docker compose -f compose.yaml -f compose.archive.yaml exec -T archive-worker python - <<'PY'
+from archive_tasks import spool
+s = spool()
+print("ready", len(s.ids(0)), "quarantine", len(list(s.quarantine.iterdir())), "free_bytes", s.snapshot()["free_bytes"])
+PY
+```
+
+若待处理数持续增长，检查两个服务是否运行、队列和挂载是否一致，再检查数据库权限、桶权限和磁盘空间。定时补偿只能恢复已落盘的记录。磁盘空间不足或采集缓存满时，尚未落盘的录音可能丢失。
+
+暂停时先执行 `docker compose -f compose.yaml up -d --no-deps asr` 关闭新采集，保留 Worker 和 Beat 处理积压。待处理数归零并处理完隔离项后，再执行 `docker compose -f compose.yaml -f compose.archive.yaml stop archive-beat archive-worker`。保留卷，避免使用 `down -v`。
+
+### 自动化验收
+
+安装 Python 3 和支持 Linux 容器的 Docker Compose v2 后，在项目根目录运行下列命令。首次运行需要下载镜像及依赖。
+
+```sh
+python tools/test_archive_compose.py
+```
+
+脚本使用随机项目名、临时凭据和内部网络创建独立 PostgreSQL、Redis、MinIO 和暂存卷，不读取部署 `.env`，不映射宿主机端口，结束时清理测试资源。测试使用合成 WAV 和确定性的 ASR、LLM 替身，无需 GPU。
+
+1. 在 Linux 运行 `test_campus_archive_flow.py` 和采集测试。Moto 只拦截当前进程的 S3 调用，测试在同一进程中用真实归档处理函数消费临时目录中的 12 条清单。
+2. 仅启动 Worker，验证 2 人的 8 条即时投递、4 个 WAV 和 2 场结算。
+3. 启动 Beat，刻意移除生产端的队列地址，验证定时补回 3 人的全部 12 条记录、6 个 WAV 和 3 场结算。检查暂存和隔离目录无积压。
+
+各轮均核对归属、响应内容、WAV 字节数与 SHA-256、结算流水，并验证越权和已结束场次的请求被拒绝。也可在独立验收环境中设置 `IM_ACCOUNTS_TEST_DATABASE_URL`，使用 `python verify_campus_archive.py --users 3 --storage s3`。该模式依赖预建测试桶、共享暂存卷、Worker 和 Beat，会迁移数据库并创建测试账号。请勿指向生产资源。测试真实推理时，另传 `--asr-url`、`--answer-url`、`--worker-models real` 和 `--wav`，指向接入同一验收环境的隔离服务及语音样本。

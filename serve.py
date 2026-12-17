@@ -25,11 +25,10 @@ def stop(children: list[subprocess.Popen]) -> None:
             child.wait()
 
 
-def main() -> int:
-    uvicorn = [sys.executable, "-m", "uvicorn"]
-    listen = ["--host", "127.0.0.1", "--workers", "1", "--no-access-log"]
+def child_environments():
     django_env = dict(os.environ)
     for name in ("AI_API_KEY", "AI_API_BASE_URL", "AI_MODEL", "IM_AI_AUTH_DATABASE_URL", "IM_ARCHIVE_DATABASE_URL",
+                 "IM_ARCHIVE_S3_WRITE_ENDPOINT", "IM_ARCHIVE_S3_WRITE_ACCESS_KEY", "IM_ARCHIVE_S3_WRITE_SECRET_KEY",
                  "RAG_DATABASE_URL", "RAG_INTERNAL_URL", "RAG_INTERNAL_TOKEN"):
         django_env.pop(name, None)
     ai_env = dict(os.environ)
@@ -39,11 +38,24 @@ def main() -> int:
     elif ai_env.get("IM_ACCOUNTS_DATABASE_URL") and ai_env.get("IM_ARCHIVE_DATABASE_URL"):
         raise RuntimeError("Set IM_AI_AUTH_DATABASE_URL to a read-only account when enabling campus archives")
     ai_env.pop("IM_DJANGO_SECRET_KEY", None)
+    ai_env.pop("IM_ARCHIVE_DATABASE_URL", None)
     for name in tuple(ai_env):
-        if name.startswith("RAG_") and name not in {"RAG_INTERNAL_URL", "RAG_INTERNAL_TOKEN", "RAG_RETRIEVAL_TIMEOUT_SECONDS"}:
+        if name.startswith(("RAG_", "IM_ARCHIVE_S3_")):
             ai_env.pop(name)
+    if os.environ.get("IM_ARCHIVE_SPOOL_ENABLED") == "1" and os.environ.get("RAG_BROKER_URL"):
+        ai_env["RAG_BROKER_URL"] = os.environ["RAG_BROKER_URL"]
     asr_env = {key: value for key, value in ai_env.items()
-               if not key.startswith("RAG_") and key not in ("AI_API_KEY", "AI_API_BASE_URL", "AI_MODEL")}
+               if key not in ("AI_API_KEY", "AI_API_BASE_URL", "AI_MODEL")}
+    for name in ("RAG_INTERNAL_URL", "RAG_INTERNAL_TOKEN", "RAG_RETRIEVAL_TIMEOUT_SECONDS"):
+        if name in os.environ:
+            ai_env[name] = os.environ[name]
+    return asr_env, ai_env, django_env
+
+
+def main() -> int:
+    uvicorn = [sys.executable, "-m", "uvicorn"]
+    listen = ["--host", "127.0.0.1", "--workers", "1", "--no-access-log"]
+    asr_env, ai_env, django_env = child_environments()
     nginx_conf = str(Path(__file__).with_name("nginx.conf").resolve())
     shutdown = Event()
     for signum in (signal.SIGTERM, signal.SIGINT):

@@ -64,6 +64,30 @@ async def disconnecting_request(app, request, disconnect, on_send):
     await asyncio.wait_for(app(scope, receive, send), 3)
 
 
+class ArchiveLauncherTests(unittest.TestCase):
+    def test_worker_credentials_are_not_forwarded_to_inference(self):
+        from serve import child_environments
+
+        settings = dict(IM_ACCOUNTS_DATABASE_URL="business", IM_AI_AUTH_DATABASE_URL="reader",
+                        IM_ARCHIVE_DATABASE_URL="writer", IM_ARCHIVE_S3_SECRET_KEY="read",
+                        IM_ARCHIVE_S3_WRITE_SECRET_KEY="write", IM_ARCHIVE_SPOOL_ENABLED="1",
+                        RAG_BROKER_URL="broker", RAG_INTERNAL_TOKEN="retrieval")
+        with patch.dict(os.environ, settings, clear=True):
+            asr, answer, business = child_environments()
+            for env in (asr, answer):
+                self.assertEqual(env["IM_ACCOUNTS_DATABASE_URL"], "reader")
+                self.assertEqual(env["RAG_BROKER_URL"], "broker")
+                self.assertNotIn("IM_ARCHIVE_DATABASE_URL", env)
+                self.assertFalse(any(key.startswith("IM_ARCHIVE_S3_") for key in env))
+            self.assertNotIn("RAG_INTERNAL_TOKEN", asr)
+            self.assertEqual(answer["RAG_INTERNAL_TOKEN"], "retrieval")
+            self.assertEqual(business["IM_ARCHIVE_S3_SECRET_KEY"], "read")
+            self.assertNotIn("IM_ARCHIVE_S3_WRITE_SECRET_KEY", business)
+            self.assertNotIn("IM_ARCHIVE_DATABASE_URL", business)
+            os.environ["IM_ARCHIVE_SPOOL_ENABLED"] = "0"
+            self.assertNotIn("RAG_BROKER_URL", child_environments()[0])
+
+
 class ArchiveHTTPTests(unittest.TestCase):
     def setUp(self):
         self.stack = ExitStack()

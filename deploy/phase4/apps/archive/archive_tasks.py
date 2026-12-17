@@ -42,6 +42,14 @@ app.conf.update(
     broker_connection_retry_on_startup=True,
     broker_connection_max_retries=10,
     task_publish_retry=False,
+    # Standalone Compose Beat must not schedule unrelated business or RAG jobs.
+    beat_schedule={
+        "scan-archive-spool": {
+            "task": "interviewmate.archive_scan",
+            "schedule": 10.0,
+            "options": {"queue": QUEUE, "expires": 30},
+        },
+    },
     timezone="Asia/Shanghai",
     enable_utc=True,
 )

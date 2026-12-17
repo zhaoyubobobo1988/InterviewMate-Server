@@ -1,0 +1,57 @@
+# Opt in with -f compose.yaml -f compose.archive.yaml after the account migrations.
+x-archive-env: &archive-env
+  IM_ACCOUNTS_DATABASE_URL: ${IM_ACCOUNTS_DATABASE_URL:?Set the business database role}
+  IM_ARCHIVE_S3_BUCKET: ${IM_ARCHIVE_S3_BUCKET:?Set the private audio bucket}
+  IM_ARCHIVE_S3_ENDPOINT: ${IM_ARCHIVE_S3_ENDPOINT:?Set the private object endpoint}
+  IM_ARCHIVE_S3_ACCESS_KEY: ${IM_ARCHIVE_S3_ACCESS_KEY:?Set the read and cleanup access key}
+  IM_ARCHIVE_S3_SECRET_KEY: ${IM_ARCHIVE_S3_SECRET_KEY:?Set the read and cleanup secret}
+  IM_ARCHIVE_SPOOL_DIR: /data/archive
+  IM_ARCHIVE_SPOOL_MIN_FREE_BYTES: ${IM_ARCHIVE_SPOOL_MIN_FREE_BYTES:?Set a disk space reserve in bytes}
+  IM_ARCHIVE_SPOOL_HIGH_BYTES: ${IM_ARCHIVE_SPOOL_HIGH_BYTES:-34359738368}
+  IM_ARCHIVE_SPOOL_LOW_BYTES: ${IM_ARCHIVE_SPOOL_LOW_BYTES:-8589934592}
+  RAG_BROKER_URL: ${RAG_BROKER_URL:?Set the Redis broker URL}
+
+x-archive: &archive
+  build:
+    context: .
+    dockerfile: Dockerfile.archive
+    target: worker
+  restart: unless-stopped
+  read_only: true
+  tmpfs:
+    - /tmp:size=64m,mode=1777
+
+services:
+  asr:
+    environment:
+      <<: *archive-env
+      IM_ARCHIVE_SPOOL_ENABLED: "1"
+      IM_AI_AUTH_DATABASE_URL: ${IM_AI_AUTH_DATABASE_URL:?Set the read-only authentication role}
+      # Override the worker-only credentials inherited from the base env_file.
+      IM_ARCHIVE_DATABASE_URL: ""
+      IM_ARCHIVE_S3_WRITE_ENDPOINT: ""
+      IM_ARCHIVE_S3_WRITE_ACCESS_KEY: ""
+      IM_ARCHIVE_S3_WRITE_SECRET_KEY: ""
+    volumes:
+      - archive-spool:/data/archive
+
+  archive-worker:
+    <<: *archive
+    environment:
+      <<: *archive-env
+      IM_ARCHIVE_DATABASE_URL: ${IM_ARCHIVE_DATABASE_URL:?Set the archive writer role}
+      IM_ARCHIVE_S3_WRITE_ENDPOINT: ${IM_ARCHIVE_S3_WRITE_ENDPOINT:-}
+      IM_ARCHIVE_S3_WRITE_ACCESS_KEY: ${IM_ARCHIVE_S3_WRITE_ACCESS_KEY:?Set the write access key}
+      IM_ARCHIVE_S3_WRITE_SECRET_KEY: ${IM_ARCHIVE_S3_WRITE_SECRET_KEY:?Set the write secret}
+    volumes:
+      - archive-spool:/data/archive
+
+  archive-beat:
+    <<: *archive
+    environment:
+      RAG_BROKER_URL: ${RAG_BROKER_URL:?Set the Redis broker URL}
+    command: ["python", "-m", "celery", "-A", "archive_tasks:app", "beat",
+              "--schedule=/tmp/archive-beat.db", "--loglevel=INFO"]
+
+volumes:
+  archive-spool:

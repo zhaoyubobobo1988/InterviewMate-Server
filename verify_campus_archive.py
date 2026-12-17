@@ -2,13 +2,15 @@
 
 Set IM_ACCOUNTS_TEST_DATABASE_URL to a disposable PostgreSQL database.
 With --storage s3, set the four IM_ARCHIVE_S3_* variables used by accounts.archive_sink
-to an already provisioned isolated bucket. The default storage uses moto (test-only).
+to an already provisioned isolated bucket. S3 mode requires an external archive worker
+and scanner. Default Moto mode processes an isolated POSIX spool in this process.
 Default ASR and LLM inference are deterministic doubles behind the actual ASGI handlers.
 To use running isolated workers, pass --asr-url, --answer-url and a spoken --wav.
 Those workers must use the same disposable database and bucket as this process.
 """
 
 import argparse
+import atexit
 import asyncio
 from collections import Counter, defaultdict
 from contextlib import AsyncExitStack
@@ -22,6 +24,7 @@ from pathlib import Path
 import secrets
 import struct
 import sys
+from tempfile import TemporaryDirectory
 from time import perf_counter
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -313,6 +316,26 @@ def safe_error(error):
     return str(error) if isinstance(error, VerificationError) else type(error).__name__
 
 
+def process_test_spool(expected):
+    """Moto intercepts S3 in this process only. Run the real persistence code here."""
+    phase4 = Path(__file__).resolve().parent / "deploy" / "phase4"
+    sys.path[:0] = [str(phase4 / "apps" / "archive"), str(phase4 / "telemetry")]
+    import archive_tasks
+
+    spool = archive_tasks.spool()
+    ids = spool.ids(0)
+    check(len(ids) == expected, f"Expected {expected} local manifests, found {len(ids)}")
+    try:
+        for archive_id in ids:
+            result = archive_tasks.process(archive_id)
+            check(result["ok"], f"Archive processing failed ({result['action']})")
+        check(not spool.ids(0), "Unprocessed local manifests")
+    finally:
+        archive_tasks.store().close()
+        archive_tasks.audio_storage()[0].close()
+    return len(ids)
+
+
 async def execute(args, report, metrics):
     from accounts.archive_sink import audio_storage
     from accounts.manage import migrate
@@ -328,6 +351,16 @@ async def execute(args, report, metrics):
         if args.storage == "moto":
             from moto import mock_aws
 
+            check(os.name == "posix", "Run the local archive verification on Linux (POSIX file locks required)")
+            # Clean up after the worker's final metrics snapshot at interpreter exit.
+            temporary = TemporaryDirectory(prefix="archive-test-")
+            atexit.register(temporary.cleanup)
+            root = temporary.name
+            for name in ("RAG_BROKER_URL", "IM_ARCHIVE_S3_WRITE_ACCESS_KEY", "IM_ARCHIVE_S3_WRITE_SECRET_KEY",
+                         "IM_ARCHIVE_S3_WRITE_ENDPOINT"):
+                os.environ.pop(name, None)
+            os.environ.update(IM_ARCHIVE_SPOOL_DIR=root, IM_ARCHIVE_SPOOL_ENABLED="1",
+                              IM_ARCHIVE_SPOOL_MIN_FREE_BYTES="0", PHASE4_METRICS_DIR=str(Path(root) / "metrics"))
             stack.enter_context(mock_aws())
             os.environ.update(IM_ARCHIVE_S3_BUCKET="archive-test-" + run_id, IM_ARCHIVE_S3_ENDPOINT="https://s3.amazonaws.com",
                               IM_ARCHIVE_S3_ACCESS_KEY="test", IM_ARCHIVE_S3_SECRET_KEY="test")
@@ -371,6 +404,9 @@ async def execute(args, report, metrics):
         if report["failures"]:
             return
         await rejected_requests(asr, answers, metrics, users[0], users[0].scene, "closed-" + run_id, "closed", 409)
+        if args.storage == "moto":
+            report["archive"]["local_manifests_processed"] = await asyncio.to_thread(
+                process_test_spool, report["archive"]["rows_expected"])
         await verify_storage(db, storage, users, question_id, args.archive_timeout, report["archive"])
 
 

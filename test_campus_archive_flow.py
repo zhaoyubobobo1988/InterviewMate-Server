@@ -9,6 +9,7 @@ import sys
 import pytest
 
 
+@pytest.mark.skipif(os.name != "posix", reason="Archive spool requires POSIX locks. Run tools/test_archive_compose.py")
 def test_concurrent_campus_archive_flow():
     if not os.environ.get("IM_ACCOUNTS_TEST_DATABASE_URL"):
         pytest.skip("Set IM_ACCOUNTS_TEST_DATABASE_URL to a disposable PostgreSQL database")
@@ -22,6 +23,7 @@ def test_concurrent_campus_archive_flow():
     print(run.stdout)
     assert report["completed_users"] == report["archive"]["settlements_verified"] == 3
     assert report["archive"]["rows_verified"] == 12 and report["archive"]["wav_hashes_verified"] == 6
+    assert report["archive"]["local_manifests_processed"] == 12
     assert report["archive"]["verified_percent"] == 100
     assert all(report["http_metrics"][probe]["succeeded"] == 1 for probe in
                ("closed_answer", "closed_asr", "foreign_answer", "foreign_asr"))

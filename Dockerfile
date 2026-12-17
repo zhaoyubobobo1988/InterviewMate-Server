@@ -14,7 +14,7 @@ COPY --chown=1004:1004 rag_gateway.py ./
 COPY --chown=1004:1004 rag/ ./rag/
 COPY --chown=1004:1004 accounts/ ./accounts/
 RUN IM_DJANGO_SECRET_KEY=collectstatic python -m django collectstatic --settings=accounts.settings --noinput --verbosity 0 \
-    && chmod 0644 /app/*.py /app/nginx*.conf && install -d -m 0700 -o 1004 -g 1004 /data
+    && chmod 0644 /app/*.py /app/nginx*.conf && install -d -m 0700 -o 1004 -g 1004 /data /data/archive
 ENV HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HOME=/tmp/huggingface HOME=/tmp OMP_NUM_THREADS=4 MKL_NUM_THREADS=4
 USER 1004:1004
 CMD ["python", "serve.py"]

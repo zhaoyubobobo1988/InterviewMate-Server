@@ -9,6 +9,7 @@ services:
       MODEL_PATH: /models/Qwen3-ASR-1.7B
       HOTWORDS_FILE: /app/hotwords.txt
       ASR_USERS_FILE: /app/users/registry.json
+      IM_ARCHIVE_SPOOL_ENABLED: "0"
       ASR_BATCH_SIZE: ${ASR_BATCH_SIZE:-32}
       ASR_BATCH_WAIT_MS: ${ASR_BATCH_WAIT_MS:-20}
       ASR_MAX_PENDING: ${ASR_MAX_PENDING:-50}
