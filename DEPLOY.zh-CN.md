@@ -1,6 +1,6 @@
 # InterviewMate Server v1.0.1 部署指南
 
-首次为桌面端部署服务时，请完成第 1 至 4 步。仅提供语音 API 时，只需完成第 1、2 步。个人知识库和录音归档按需部署。仅验证归档链路时，解压源码后直接执行第 6 节的隔离测试，无需 GPU。
+首次为桌面端部署服务时，请完成第 1 至 4 步。仅提供语音 API 时，只需完成第 1、2 步。个人知识库和录音归档按需部署。仅验证归档链路时，使用当前主分支的源码执行第 6 节的隔离测试，无需 GPU。
 
 | 使用场景 | 需要准备 |
 | --- | --- |
@@ -108,7 +108,7 @@ docker compose -f compose.yaml exec -T asr python -c "import urllib.request; pri
 在同机反向代理配置自己的域名、可信 TLS 证书及私钥，将请求转发到 `127.0.0.1:18085`。保留原始 Host 和 Authorization，支持 WebSocket 升级，对回答流禁用代理缓冲。将管理后台限制在可信访问范围内。代理和容器之间应明确配置可信的转发协议，部署后检查 Django 后台登录和 CSRF 校验。
 
 1. 打开自有 HTTPS 入口的 `/admin/`，确认管理员可登录。桌面端注册新账号后，管理员为其分配分钟数。
-2. 使用[支持外部连接文件的客户端源码](https://github.com/zhaoyubobobo1988/InterviewMate/blob/57c7f5dd4362d4c2bc9c2b0c136c3a7f15a58241/README.md)。按客户端说明在本地创建 `campus-connection.json`，将下方示例替换为自己的 HTTPS 入口。
+2. 安装 [InterviewMate v1.0.3](https://github.com/zhaoyubobobo1988/InterviewMate/releases/tag/v1.0.3)。首次启动会生成空白的 `campus-connection.json`。按[客户端连接说明](https://github.com/zhaoyubobobo1988/InterviewMate#接入自建服务)打开文件，将下方示例替换为自己的 HTTPS 入口。
 3. 重新启动客户端，验证登录、余额、开场、转写、流式回答、结束结算和退出。`/health` 成功只说明语音服务就绪。
 
 ```json
@@ -117,7 +117,7 @@ docker compose -f compose.yaml exec -T asr python -c "import urllib.request; pri
 }
 ```
 
-桌面端 v1.0.2 的五个既有安装包仍指向本机示例。外部文件配置功能已在客户端源码中提供，本次发布不更新桌面安装包。不要将 PostgreSQL、MinIO、Redis 或上游模型的地址和凭据填入客户端。
+从桌面端 v1.0.2 升级后也需要配置外部连接文件。不要将 PostgreSQL、MinIO、Redis 或上游模型的地址和凭据填入客户端。
 
 ## 5. 按需接入个人知识库
 
@@ -140,7 +140,7 @@ docker compose -f compose.yaml -f compose.campus-knowledge.yaml up -d
 
 ### 先做隔离验收
 
-只需 Python 3.11 或更新版本、Docker 和 Compose。首次运行需要下载依赖。脚本创建独立的 PostgreSQL、Redis、MinIO 和内部网络，生成临时凭据，不读取部署 `.env`，结束后删除测试容器和测试卷。推理使用确定性替身，音频为合成 WAV。
+建议在[当前主分支](https://github.com/zhaoyubobobo1988/InterviewMate-Server/tree/main)运行测试。v1.0.1 发布包中的测试环境依赖旧版 MinIO 镜像，主分支已改用经过 SHA-256 校验的上游二进制文件。只需 Python 3.11 或更新版本、Docker 和 Compose。首次运行需要下载依赖。脚本创建独立的 PostgreSQL、Redis、MinIO 和内部网络，生成临时凭据，不读取部署 `.env`，结束后删除测试容器和测试卷。推理使用确定性替身，音频为合成 WAV。
 
 ```sh
 python3 tools/test_archive_compose.py
