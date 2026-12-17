@@ -54,4 +54,8 @@ curl http://127.0.0.1:18085/health
 
 模型权重、账号、密钥、上传文件、录音、运行日志和生产部署配置均不随源码提供。启用分析归档前请确认用户知情同意、存储权限和保留期限。使用外部模型时，请核对会发送给模型的音频、文本和图片范围。
 
-基础测试命令见上文。开发环境可运行 `python -m pytest -q`。数据库和对象存储集成测试应连接一次性测试资源，避免使用业务库。分词器与模板的来源和许可见 [NOTICE](rag/tokenizer_data/NOTICE.md) 和 [LICENSE](rag/tokenizer_data/LICENSE)。
+基础测试命令见上文。开发环境可运行 `python -m pytest -q`。数据库和对象存储集成测试应连接一次性测试资源，避免使用业务库。
+
+## 许可证
+
+本项目的原创代码采用 [MIT 许可证](LICENSE)。第三方依赖、模型和相关资源保留各自的许可。分词器数据和重排模板的来源见 [NOTICE](rag/tokenizer_data/NOTICE.md)，许可见 [Apache License 2.0](rag/tokenizer_data/LICENSE)。
