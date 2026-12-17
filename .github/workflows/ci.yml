@@ -85,6 +85,11 @@ jobs:
         run: |
           python -m pip install -r requirements-ci.txt
           python -m pip check
+          # MinerU requires a different Starlette version than the API.
+          python -m venv "$RUNNER_TEMP/mineru"
+          "$RUNNER_TEMP/mineru/bin/python" -m pip install -r requirements-mineru.txt
+          "$RUNNER_TEMP/mineru/bin/python" -m pip check
+          echo "RAG_MINERU_PYTHON=$RUNNER_TEMP/mineru/bin/python" >> "$GITHUB_ENV"
           python -m compileall -q accounts rag deploy/phase4 tools *.py
       - name: Run the full suite against three disposable databases
         run: |

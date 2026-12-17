@@ -29,8 +29,6 @@ import pypdfium2 as pdfium
 from PIL import Image
 from pypdf import PdfReader
 
-from mineru import ParseResult, parse
-
 from . import chunking, corrections
 from .vision import PROMPT_VERSION, VisionClient, VisionConfig
 
@@ -265,6 +263,8 @@ def first_body(block):
 
 
 def render_mini(middle_json, page, block) -> str:
+    from mineru import ParseResult
+
     mini_page = page.model_copy(update={"blocks": [block]})
     mini = ParseResult(middle_json=middle_json.model_copy(update={"pages": [mini_page]}))
     try:
@@ -816,6 +816,8 @@ def main(argv=None) -> int:
     expected_pages = min(pdf_pages, max(1, args.limit_pages)) if args.limit_pages else pdf_pages
 
     logger.info("parsing %s (%d PDF pages) with MinerU flash", source.name, pdf_pages)
+    from mineru import parse
+
     parse_started = time.perf_counter()
     result = parse(str(source), tier="flash", ocr_mode="txt", page_range="all")
     parse_seconds = round(time.perf_counter() - parse_started, 2)
