@@ -19,3 +19,13 @@ rag/bank_benchmark.py
 rag/bench*.py
 rag/trace_*.py
 rag/manual_export.py
+*.env
+*.key
+*.pem
+*.pfx
+*.p12
+*.sqlite*
+*.wav
+.tmp/
+知识库文档/
+知识库测试文档/
