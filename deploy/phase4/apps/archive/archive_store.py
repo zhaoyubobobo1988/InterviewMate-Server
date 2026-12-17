@@ -1,4 +1,4 @@
-"""Short synchronous 85 transactions for the Archive worker.
+"""Short synchronous database transactions for the Archive worker.
 
 Two tiny pools are created lazily in each prefork child: one SELECT-only pool
 using the existing Django role and one INSERT/UPDATE pool using the existing
@@ -42,7 +42,7 @@ class ArchiveStore:
                 timeout=4,
             )
             self._read.open()
-            watch_pg_pool(self._read, "archive_pg_read85", asynchronous=False)
+            watch_pg_pool(self._read, "archive_pg_read", asynchronous=False)
         return self._read
 
     def _write_pool(self):
@@ -53,7 +53,7 @@ class ArchiveStore:
                 timeout=4,
             )
             self._write.open()
-            watch_pg_pool(self._write, "archive_pg_write85", asynchronous=False)
+            watch_pg_pool(self._write, "archive_pg_write", asynchronous=False)
         return self._write
 
     @property

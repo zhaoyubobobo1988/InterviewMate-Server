@@ -386,7 +386,7 @@ async def lifespan(application):
         await configure_account_auth(application, stack)
         accounts = getattr(application.state, "accounts", None)
         if accounts is not None:
-            watch_pg_pool(accounts.pool, "answer_accounts85", asynchronous=True)
+            watch_pg_pool(accounts.pool, "answer_accounts", asynchronous=True)
         await stack.enter_async_context(observe_event_loop("answer"))
         rag_url = os.environ.get("RAG_INTERNAL_URL")
         if accounts is None:

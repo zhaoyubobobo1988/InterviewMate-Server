@@ -164,7 +164,7 @@ async def lifespan(application: FastAPI):
         raise ValueError("RAG_INTERNAL_TOKEN must not be empty")
     application.state.authorization = f"Bearer {token}".encode()
     store = KnowledgeStore.from_env(default_max_size=16)
-    watch_pg_pool(store.pool, "retrieval_knowledge81", asynchronous=True)
+    watch_pg_pool(store.pool, "retrieval_knowledge", asynchronous=True)
     application.state.objects = None if os.environ.get("RAG_READ_ONLY") == "1" else ObjectStore()
     scheduler = RagScheduler(
         capacity=int(os.environ.get("RAG_REALTIME_CAPACITY", "1600")),

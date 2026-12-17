@@ -60,12 +60,12 @@ _ACCOUNT_STATS = ("pg_connections_total", "pg_connections_active", "pg_lock_wait
 
 
 async def _account_stats_loop(store):
-    """Low-frequency, read-only aggregate of the existing 85 connection.
+    """Low-frequency, read-only aggregate of the account database connection.
 
     Only this database is inspected. No SQL text, DSN, query parameter, user,
     session, or application content is exported or logged.
     """
-    labels = {"target": "accounts85"}
+    labels = {"target": "accounts"}
     while True:
         try:
             async with store.pool.connection() as db:
@@ -124,9 +124,9 @@ def create_app(database_url=None, *, clock=None):
     async def lifespan(application):
         async with open_store(database_url or os.environ["IM_ACCOUNTS_DATABASE_URL"], clock=clock, max_size=8) as store, AsyncExitStack() as resources:
             application.state.accounts = store
-            watch_pg_pool(store.pool, "business_accounts85", asynchronous=True)
+            watch_pg_pool(store.pool, "business_accounts", asynchronous=True)
             await resources.enter_async_context(observe_event_loop("business"))
-            stats_task = asyncio.create_task(_account_stats_loop(store), name="phase4-accounts85-stats")
+            stats_task = asyncio.create_task(_account_stats_loop(store), name="phase4-accounts-stats")
             audio = None
             knowledge = None
             try:
@@ -141,7 +141,7 @@ def create_app(database_url=None, *, clock=None):
                         pool = await resources.enter_async_context(AsyncConnectionPool(
                             management_url, open=False, min_size=1, max_size=4, kwargs={"row_factory": dict_row},
                         ))
-                        watch_pg_pool(pool, "business_knowledge81", asynchronous=True)
+                        watch_pg_pool(pool, "business_knowledge", asynchronous=True)
                     knowledge = CampusKnowledge(pool)
                 application.state.knowledge = knowledge
                 try:

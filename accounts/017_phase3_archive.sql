@@ -1,5 +1,4 @@
--- Phase 3 additive migration.  Must be run by the 85 database owner (postgres)
--- through the formal operations entry, not by an application role.
+-- Run this additive migration as the account database owner, not as an application role.
 BEGIN;
 SET lock_timeout = '5s';
 ALTER TABLE interviewmate.analysis_requests

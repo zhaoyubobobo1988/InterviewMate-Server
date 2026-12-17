@@ -9,6 +9,8 @@
 | 账号 | [accounts/](accounts/) | 处理登录、场次、心跳、时长结算和 Django 管理后台 |
 | 知识库 | [rag/](rag/) | 解析文档，构建个人索引，执行向量检索、BM25、RRF 融合与重排 |
 
+完整安装、升级和验收步骤见[服务端部署指南](DEPLOY.zh-CN.md)。
+
 ## 启动语音服务
 
 准备 Linux、Python 3.11 或更新版本、Docker Compose、NVIDIA GPU 及 NVIDIA Container Toolkit。默认镜像使用 CUDA 12.8 和 PyTorch 2.8。模型由下载脚本从 ModelScope 获取，脚本校验文件大小和 SHA-256。
