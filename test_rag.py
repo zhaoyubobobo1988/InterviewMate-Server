@@ -205,6 +205,56 @@ def test_pooling_contract_and_experience_gate():
     run(scenario())
 
 
+def test_english_question_reaches_all_retrievers_unchanged_with_chinese_evidence():
+    from rag import lexical
+
+    query = "How did your project prevent duplicate writes with PostgreSQL?"
+    memo = "我负责重试去重，用 PostgreSQL 唯一约束防止重复写入。"
+    rows = [{"document_id": uuid4(), "revision_id": uuid4(), "chunk_id": uuid4(),
+             "filename": "notes.md", "section_title": "重试", "chunk_index": i, "content": content,
+             "kind": kind} for i, (kind, content) in enumerate([
+                 ("reference", "通用方案建议使用幂等键。"), ("experience", memo)])]
+    calls = []
+
+    class Store:
+        async def has_ready(self, user, *, source_revisions=()):
+            return user == "owner" and all(rev == rows[1]["revision_id"] for rev in source_revisions)
+
+        async def nearest(self, user, vector):
+            assert vector[0] == 1.0
+            return rows
+
+        async def lexical_candidates(self, user, question):
+            calls.append(("BM25", question))
+            counts, length = lexical.counts(memo)
+            for text, hit in [(question, True), ("How did your project prevent duplicate writes?", False)]:
+                score = lexical.score(lexical.tokenize(text), counts, length, length, dict.fromkeys(counts, 1), 2)
+                assert (score > 0) is hit
+            return [rows[1]]
+
+    def model(request):
+        body = json.loads(request.content)
+        if request.url.path == "/v1/embeddings":
+            calls.append(("embed", body["input"][0].split("\nQuery: ")[1]))
+            return httpx.Response(200, json={"data": [{"index": 0, "embedding": [1.0] + [0.0] * (DIMENSIONS - 1)}]})
+        calls.append(("rerank", body["query"]))
+        assert body["documents"][0].endswith(memo)
+        # Even a higher-scored reference cannot stand in for a personal accomplishment.
+        return httpx.Response(200, json={"results": [
+            {"index": 0, "relevance_score": 0.8}, {"index": 1, "relevance_score": 0.99}]})
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(model)) as client:
+            models = PoolingModels(client, "http://embed.test", "http://rerank.test")
+            queue = RagScheduler(capacity=2, pipelines=1, embedding=1, reranking=1)
+            runtime = RagRuntime(Store(), models, queue, 0.6, hybrid=True)
+            result = await runtime.retrieve("owner", RagQuery(question=query, request_id="en-1"))
+            assert [item.content for item in result["sources"]] == [memo]
+            assert calls == [("embed", query), ("BM25", query), ("rerank", query)]
+
+    run(scenario())
+
+
 def test_unavailable_reranker_does_not_return_unranked_candidates():
     async def scenario():
         async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(503))) as client:

@@ -330,6 +330,67 @@ class ContextTests(_Harness):
 
 
 class StreamTests(_Harness):
+    def test_interview_language_and_source_are_bound_to_one_stream_per_question(self):
+        lookups = []
+        evidence = "我负责重试逻辑，团队负责数据库迁移。"
+
+        class Gateway:
+            async def retrieve(self, user, question, request_id, version):
+                lookups.append((user, question, version))
+                return [{"citation": "资料1", "sourceKind": "experience", "title": "项目笔记",
+                         "text": evidence}], "grounded", {}
+
+        service.app.state.rag = Gateway()
+        preference = "用中文分两点回答。"
+        for i, (question, target, compare) in enumerate([
+            ("什么是幂等？", "", False),
+            ("What is idempotency?", "英语（English）", False),
+            ("What did you implement in your project?", "英语（English）", True),
+            ("如何避免重复写入？", "英语（English）", True),
+            ("重试时 how do you prevent duplicate writes?", "英语（English）", True),
+            ("再試行の重複をどう防ぎますか？", "日语（Japanese）", True),
+            ("如何防止重复提交？", "韩语（Korean）", True),
+            ("How do retries work?", "德语（German）", True),
+            ("Wie funktioniert das?", "法语（French）", False),
+        ]):
+            with self.subTest(question=question, target=target):
+                style = "自定义"
+                if target:
+                    style += f" · 用{target}作答 · 逐句中文对照" if compare else f" · 仅用{target}作答"
+                payload = {"question": question, "question_id": f"q-{i}",
+                           "settings": {"styleName": style, "systemPrompt": preference}}
+                if i == 2:
+                    payload.update(knowledge_mode="server", knowledge_version="version-1")
+                # The transport simulates generation. Check the actual model inputs and stream boundaries.
+                text = "[A]Part 1\n[Z]第一部分" if compare else "Part 1"
+                self.response_factory = lambda req: httpx.Response(
+                    200, headers={"content-type": "text/event-stream"}, stream=_Stream(success_parts(list(text))))
+                with self.client.stream("POST", "/v1/answers/stream", json=payload, headers=self.headers()) as response:
+                    self.assertEqual(response.status_code, 200)
+                    events = self.events(response)
+                self.assertEqual(events[-1]["type"], "done")
+                self.assertTrue(all(e["question_id"] == f"q-{i}" for e in events))
+                self.assertEqual("".join(e["delta"] for e in events if e["type"] == "delta"), text)
+                self.assertEqual(len(self.requests), i + 1)
+                system, user = json.loads(self.requests[-1].content)["messages"]
+                self.assertNotIn(preference, system["content"])
+                self.assertIn("不得编造", system["content"])
+                self.assertIn("仅按 style.name", system["content"])
+                if compare:
+                    self.assertIn("没有问号的对话", system["content"])
+                    self.assertIn("对方原话", system["content"])
+                for marker in ("[Q]", "[A]", "[Z]", "[C]"):
+                    self.assertEqual(marker in system["content"], compare)
+                data = json.loads(user["content"])
+                self.assertEqual(data["question"], question)
+                self.assertEqual(data["style"], {"preference": preference, "name": style})
+                if i == 2:
+                    self.assertEqual(lookups, [("alice", question, "version-1")])
+                    self.assertEqual(data["knowledge"]["sources"][0]["text"], evidence)
+                    self.assertEqual(data["knowledge"]["sources"][0]["sourceKind"], "experience")
+                else:
+                    self.assertEqual(data["knowledge"], {"status": "off"})
+
     def test_legacy_audio_post_delivers_transcript_then_answer(self):
         context_id = self.new_context()
         result = {"text": "MySQL 为什么用 B+ 树？", "elapsed_ms": 25, "request_id": "asr-1",
