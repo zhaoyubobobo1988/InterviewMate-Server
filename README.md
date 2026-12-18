@@ -4,6 +4,8 @@
 
 <h1>InterviewMate Server</h1>
 
+**简体中文** · [English](README.en.md)
+
 为面试练习提供语音转写、流式回答、账号管理和个人知识库。
 
 [![GitHub Actions 测试状态](https://github.com/zhaoyubobobo1988/InterviewMate-Server/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/zhaoyubobobo1988/InterviewMate-Server/actions/workflows/ci.yml) [![最新版本](https://img.shields.io/github/v/release/zhaoyubobobo1988/InterviewMate-Server?label=release&color=316e69)](https://github.com/zhaoyubobobo1988/InterviewMate-Server/releases/latest) [![MIT 许可证](https://img.shields.io/github/license/zhaoyubobobo1988/InterviewMate-Server?color=a06422)](LICENSE)
